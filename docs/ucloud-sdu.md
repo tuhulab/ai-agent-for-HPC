@@ -184,7 +184,7 @@ Instead, UCloud captures the session's unmounted working tree at job completion 
 ```
 /Member Files: <User#Tag> (<DriveID>)/Jobs/<AppName>/<JobID>/<User#Tag>/
 ```
-(Example: `/Member Files: TuHu#2222 (914637)/Jobs/JupyterLab/12378971/TuHu#2222/my-repo/`)
+(Example: `/Member Files: User#1234 (123456)/Jobs/JupyterLab/12378971/User#1234/my-repo/`)
 
 **Recovery Options**:
 1. **Files UI**: In the UCloud portal, go to `Files` (`/app/drives`) → navigate to `Jobs/<AppName>/<JobID>/<User#Tag>/` → move/copy the repo to your permanent project folder.
@@ -476,7 +476,7 @@ UCloud supports two primary login mechanisms:
 ### Automation Notes
 
 - **URL**: `https://cloud.sdu.dk/app`
-- **Project Context**: The active project is displayed in the **top right corner** (e.g., "BINF INFIMM"). Jobs are billed to and run within this project. **Always verify** the correct project is selected before exploring apps or starting jobs. Click the project name to switch contexts.
+- **Project Context**: The active project is displayed in the **top right corner** (e.g., `My workspace` or `<PROJECT_NAME>`). Jobs are billed to and run within this project. **Always verify** the correct project is selected before exploring apps or starting jobs. Click the project name to switch contexts.
 - **2FA Handling**: Automated agents must pause to request the 2FA code or use a programmatic TOTP generator if the secret is available.
 - **Job Submission**: Jobs are submitted via the "Apps" interface. The `terminal-ubuntu` app provides a standard environment.
 - **Input Field Caution**: When setting job duration (e.g., "Hours"), the input field may have a default value. Automation scripts must **clear the field** before typing to avoid appending values (e.g., typing "1" into a field with "1" results in "11").
@@ -484,13 +484,13 @@ UCloud supports two primary login mechanisms:
 - **Cleanup Protocol**: Automated agents should **always prompt the user** after a job session to ask if the job should be stopped (using the Long Click method) to prevent unnecessary resource usage.
 - **Backup Implementation**:
     - **Strategy**: Periodic backup using `restic` (snapshot-based, incremental).
-    - **Source**: `TB group` drive (mount to `/work/TB_group`).
-    - **Destination**: `Data_backup` drive (mount to `/work/Data_backup`).
+    - **Source**: Primary project drive (e.g., mount to `/work/<PROJECT_DRIVE>`).
+    - **Destination**: Backup drive (e.g., mount to `/work/<BACKUP_DRIVE>`).
     - **Setup**:
-        1.  **Critical**: Ensure drives are mounted correctly in the job configuration. For "TB group", verify it appears in `/work` after starting the job.
-        2.  Copy the `scripts/restic_wrapper.sh` script to the destination drive (or `/work`).
+        1.  **Critical**: Ensure drives are mounted correctly in the job configuration and verify they appear under `/work` after starting the job.
+        2.  Copy `scripts/backup/restic_wrapper.sh` to the destination drive (or run it from the repo).
         3.  Create a secure password file (e.g., `restic_pw.txt`).
-        4.  Run: `./scripts/restic_wrapper.sh backup -r /work/Data_backup/repo -s /work/TB_group -p /work/Data_backup/restic_pw.txt`.
+        4.  Run: `./scripts/backup/restic_wrapper.sh backup -r /work/<BACKUP_DRIVE>/repo -s /work/<PROJECT_DRIVE> -p /work/<BACKUP_DRIVE>/restic_pw.txt`.
 
 ---
 

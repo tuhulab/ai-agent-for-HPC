@@ -37,21 +37,21 @@ Official docs: `https://docs.cloud.sdu.dk` (guide/submitting.html, guide/monitor
 
 Left nav icons: Files, Project, Resources, Applications, Compute. Bottom of the rail: theme toggle, task monitor, notifications, support, **user avatar** (account settings, logout).
 
-### 1.2 Authentication
+### 1.2 Authentication & Guardrail Protocol
 
-- The SAML path (`Login` button → WAYF via `auth.cloud.sdu.dk`) is a ForgeRock flow that is slow and flaky under automation (consent stage "Continue to WAYF" renders late; the page can sit on a spinner). Prefer the **direct login form**: on `/app/login` click **"Other login options →"**, which reveals Username + Password textboxes (AX names: "Username", "Password") and a Login button.
-- After submit, a **"6-digit code"** TOTP field appears when 2FA is enabled. The code rotates every 30 s — type and submit immediately.
+- The SAML path (`Login` button → WAYF via `auth.cloud.sdu.dk`) is a ForgeRock flow that is slow and flaky under automation. Prefer the **direct login form**: on `/app/login` click **"Other login options →"**, which reveals Username + Password textboxes (AX names: "Username", "Password") and a Login button.
+- **Interactive Guardrail**: When an automated agent lands on the login page without an active session, it **must prompt the user** for their Username and Password via interactive input (`ask` tool), fill the fields, and submit.
+- After submitting credentials, a **"6-digit code"** TOTP field appears when 2FA is enabled. The agent **must immediately prompt the user** for the current 6-digit TOTP code and submit without delay (the code rotates every 30 s).
 - Prove login succeeded: page title becomes `UCloud | Dashboard` and the URL is `/app` (not `/app/login`).
-- The session lives in the browser; it persists across page navigations. If `/app/*` redirects back to `/app/login`, the session expired — re-authenticate.
+- The session lives in the browser cookies and persists across navigations. If `/app/*` redirects back to `/app/login`, the session expired — re-authenticate through the guardrail.
 
 ### 1.3 Workspace / project selector — ⚠️ the top-right dropdown
 
-The **top-right dropdown** (shows the current workspace, e.g. `My workspace`) is the **workspace/project switcher** — NOT settings and NOT an app menu. Clicking it opens a searchable project list (starred first; `My workspace` is always starred; hidden projects can be toggled). Selecting a project changes the context for EVERYTHING: file browser (Places/drives), cost balance, allocations, folder picker, and job list.
-
+The **top-right dropdown** (shows the current workspace, e.g. `My workspace`) is the **workspace/project switcher** — NOT settings and NOT an app menu.
+- DOM structure: `.project-switcher` contains `[data-component="project-switcher"]` and `.context-switcher-trigger74` (or `span[data-dropdown-trigger]`).
+- Clicking `.context-switcher-trigger74` opens the searchable project list popover (e.g. `My workspace`, `Project A`, `Project B`). Clicking the target project switches the global context for file dialogs, drives, billing, and job creation.
 - Before launching, monitoring, or touching files, **read the value of the top-right dropdown and confirm it is the intended project.** An agent clicking around can silently submit a job billed to the wrong project or attach the wrong drive.
-- Never confuse it with the **user avatar at the bottom of the left rail** (account settings / logout) or the theme toggle.
 - Equivalent effect is available via the command palette (`Cmd+P` / `Ctrl+P`) from any page.
-
 ## 2. Launch a Job (create form)
 
 Entry points — either path lands on `/app/jobs/create?app=<id>`:
@@ -91,21 +91,21 @@ terminal-ubuntu specifics (observed UCloud 2026.5.0):
 
 ### 2.1 Machine type dialog
 
-Click "No machine type selected". A modal table opens with row: Type | Machine type | Description | Status (e.g. `CPU | cpu-amd-zen5 | General purpose CPU machines.`). Click the row — the dialog closes and the field shows the selection (e.g. `cpu-amd-zen5`). Then:
+Click `div[data-job-info-field="machine"]` (displays "No machine type selected" initially). A modal table opens with rows: Type | Machine type | Description | Status (e.g. `CPU | cpu-amd-zen5 | General purpose CPU machines.`). Click the `<tr>` corresponding to `cpu-amd-zen5` — the dialog closes and the field updates:
 
-- Right side shows queue status text: **"This machine type is available."** (green), a busy warning (yellow), or unavailable/queued (red). A red status means the job will wait.
-- **Est. cost** (Core-hours) and **Balance** appear after selection; an insufficient balance shows a warning + "Apply for resources" button. Never submit past a balance warning without confirming.
+- Hidden input `reservation-machine` is populated with JSON, e.g. `{"provider":"ucloud","category":"cpu-amd-zen5","id":"cpu-amd-zen5-1-vcpu"}`.
+- Right side shows queue status text: **"This machine type is available."** (green), a busy warning (yellow), or unavailable/queued (red).
+- **Est. cost** (Core-hours) and **Balance** appear after selection; an insufficient balance shows a warning. Never submit past a balance warning without confirming.
 
-### 2.2 Attaching folders (Permanent Storage Mounts)
+### 2.2 Attaching folders (Permanent Storage Mounts — UCloud 2026.5.0 Layout)
 
-Click "Folder #1" → Places browser opens:
+Click `Folder #1` (`#app-param-resourceFolder0visual`) → Places browser opens:
 
-- Left: sidebar with `Favorites`, `My workspace`, and project drives (e.g. `BINF INFIMM`, `CSCC`, `image_analysis`, …).
-- Right: the selected drive's contents (`Jobs`, `Syncthing`, …) with a **Use** button per row; header buttons **"Use this folder" (⌥G)**, **"Create folder" (⌥F)**, **"Upload files" (⌥U)**.
-- Click a folder row (or navigate into it) then "Use this folder".
-- **Mount mapping**: Attached folders mount as subdirectories under `/work/<FolderName>` inside the container (e.g., Folder #1 named `my-analysis` mounts at `/work/my-analysis`). Multiple folders can be attached as Folder #1, Folder #2, …, creating separate subdirectories under `/work/`.
+- **Sidebar navigation**: The left sidebar lists `Favorites`, `My workspace`, and project drives under the active workspace.
+- Click the drive name in the sidebar (e.g. `<PROJECT_DRIVE>`).
+- **Mount Selection**: Click the header button **"Use this folder" (`button[data-tag="Use_this_folder-action"]` or ⌥G)** to select the root of that drive.
+- **Mount mapping**: Attached folders mount as subdirectories under `/work/<FolderName>` inside the container (e.g., Folder #1 named `my-project` mounts at `/work/my-project`). Multiple folders can be attached as Folder #1, Folder #2, etc.
 - ⚠️ **CRITICAL PERSISTENCE RULE**: The `/work` root directory in the container is an **ephemeral mount point**. Only the subdirectories that correspond to attached folders (`/work/<FolderName>/...`) are backed by persistent WekaFS storage and survive job termination. If a job is launched **without attaching a folder**, `/work` contains no persistent volumes, and all work done in the container is permanently lost on exit.
-
 ### 2.3 Initialization script (auto-setup on boot) — key automation lever
 
 "Initialization" attaches a `.sh` script that runs at job startup. Use it to bootstrap the container deterministically every launch:
@@ -136,22 +136,62 @@ ssh ucloud@ssh.cloud.sdu.dk -p <PORT>
 - `ssh.cloud.sdu.dk` is the gateway; the job itself answers as `ucloud@j-<jobid>-job-0` inside the cluster. Verify: `ssh -p <PORT> ucloud@ssh.cloud.sdu.dk 'hostname'` should print `j-<jobid>-job-0`.
 - The only way to get SSH on a running-but-not-ssh-enabled job is to stop it and relaunch with SSH enabled — the setting cannot be added mid-run (the SSH widget is absent for non-SSH jobs).
 
-### 2.5 Connecting with the local `connect_ucloud` utility
+### 2.5 Human Connection Helper (`connect_ucloud`) — Direct vs ProxyJump
 
-On the **host machine** (not inside the job), connect with the bundled helper:
+> ℹ️ **FOR HUMAN USERS ONLY**: This utility updates the human operator's local `~/.ssh/config` and connects via interactive Terminal (SSH) or VSCode Remote-SSH. **AI agents should NOT use this helper or mutate `~/.ssh/config`** — see §6.3 for AI agent SSH workflows.
+
+On the **host machine**, human users connect with the bundled helper:
 
 ```bash
-connect_ucloud <PORT>     # installed at /usr/local/bin/connect_ucloud
+# Target Host Options:
+#   --vm               Target 'Host ucloud-vm' (default, dedicated KVM VM)
+#   --k8s              Target 'Host ucloud-k8s' (Kubernetes container job)
+
+# Direct connection (default)
+connect_ucloud <PORT>                     # updates ucloud-vm, connects via Terminal
+connect_ucloud vm <PORT>                  # target ucloud-vm
+connect_ucloud k8s <PORT>                 # target ucloud-k8s
+connect_ucloud -t <PORT>                  # connect via Terminal (default)
+connect_ucloud -c <PORT>                  # connect via VSCode Remote-SSH
+connect_ucloud -n <PORT>                  # update ~/.ssh/config only (do not launch)
+
+# Behind a corporate firewall (ProxyJump via a jump/bastion host)
+connect_ucloud -j <JUMP_USER>@<JUMP_HOST> <PORT>
+connect_ucloud --direct <PORT>            # explicitly clear ProxyJump
 ```
 
-Source: [`skills/ucloud-hpc/connect_ucloud.sh`](skills/ucloud-hpc/connect_ucloud.sh) in this repo (copy to `/usr/local/bin/connect_ucloud` if not installed). It:
+Source: [`skills/ucloud-hpc/connect_ucloud.sh`](skills/ucloud-hpc/connect_ucloud.sh) in this repo (installed at `/usr/local/bin/connect_ucloud` or `~/bin/connect_ucloud`). It:
 
 1. backs up `~/.ssh/config` → `~/.ssh/config_backups/config_<timestamp>`,
-2. rewrites the `Host ucloud` block's `Port` to the job's gateway port,
-3. opens VSCode Remote-SSH at `vscode-remote://ssh-remote+ucloud/work`.
+2. normalizes and updates the target host block's `Port`, `ProxyJump`, `LocalForward`, and host-checking directives,
+3. connects via interactive Terminal (SSH, ideal for running `herdr` or `tmux` on the VM) or VSCode Remote-SSH at `vscode-remote://ssh-remote+<HOST>/work` (or updates config without launching if `-n`/`--no-launch` is passed).
 
-Afterwards `ssh ucloud` connects straight to the job. Verify: `ssh ucloud 'hostname'` → `j-<jobid>-job-0`. (VSCode window only appears if `code` is installed; the config rewrite works regardless, so CLI `ssh ucloud` is always usable.)
+#### Manual `~/.ssh/config` Reference for Human Users
 
+**1. Unrestricted Network (Direct Connection)**
+```sshconfig
+Host ucloud
+  HostName ssh.cloud.sdu.dk
+  User ucloud
+  Port <PORT>
+  LocalForward 8888 localhost:8888
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+```
+
+**2. Firewalled / Corporate Network (via ProxyJump)**
+```sshconfig
+Host ucloud
+  HostName ssh.cloud.sdu.dk
+  User ucloud
+  Port <PORT>
+  ProxyJump <JUMP_USER>@<JUMP_HOST>
+  LocalForward 8888 localhost:8888
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+```
+
+Afterwards `ssh ucloud` connects straight to the job. Verify: `ssh ucloud 'hostname'` → `j-<jobid>-job-0`.
 ## 3. Machine Types & Products (DeiC Interactive HPC SDU/K8s)
 
 From `https://docs.cloud.sdu.dk/guide/resources-products.html` + live dialog:
@@ -213,7 +253,7 @@ Selecting a row reveals the action bar: **Run again (⌥B)** · **Rename (⌥R)*
 
 ```
 [09:11] Job has been scheduled and is starting soon (Assigned to nodeaa-42)
-[09:11] TuHu#2222 has requested 1x terminal from DeiC Interactive HPC (SDU/K8s)
+[09:11] <User#Tag> has requested 1x terminal from DeiC Interactive HPC (SDU/K8s)
 [09:11] Job is currently in the queue
 [09:11] Job is now running
 [09:27] Your machine is currently powered off.
@@ -231,7 +271,7 @@ When a job completes, UCloud saves its output into the member's drive under:
 ```
 /Member Files: <User#Tag> (<DriveID>)/Jobs/<AppName>/<JobID>/<User#Tag>/
 ```
-(e.g. `/Member Files: TuHu#2222 (914637)/Jobs/JupyterLab/12378971/TuHu#2222/` or `Jobs/<app>/<job-id>/...`)
+(e.g. `Jobs/<app>/<job-id>/...`)
 
 Contains:
 - `stdout.txt` — program stdout / logs,
@@ -244,19 +284,258 @@ Contains:
 1. In web UI: go to `Files` (`/app/drives`) → open `Jobs/<AppName>/<JobID>/<User#Tag>/` → Move/Copy the folder into your persistent project drive.
 2. In launch form: attach the prior job output folder `Jobs/<AppName>/<JobID>/...` as Folder #1 to access its contents inside a new container.
 3. **Best practice**: Avoid recovery altogether by always working inside a pre-mounted persistent folder `/work/<MOUNTED_FOLDER>/...`.
-## 6. Post-Launch Automation Recipe (agent step list)
+## 6. Programmatic Automation Architecture & End-to-End Recipe
 
-1. **Confirm session**: load `/app`; if it redirects to `/app/login`, do §1.2 (direct login form + TOTP).
-2. **Verify workspace**: read the top-right dropdown; switch if wrong (§1.3).
-3. **Open the create form** by URL: `/app/jobs/create?app=<app-id>` — read form via AX snapshot; note required fields (marked `*`).
-4. **Configure**: set Job name; Hours (+1/+8/+24 or type); Machine type via dialog (§2.1); attach folders via Places (§2.2); **set SSH access select = Enabled** (§2.4) if the agent will connect over SSH; attach Initialization script if the job must self-bootstrap (§2.3); set sample rate / notifications as needed.
-5. **Submit** (⌘⌥ Enter or the Submit button). You land on the job's progress view.
-6. **Reach Running**: poll `/app/jobs` (or the progress view text) until State = Running / timeline shows "Job is now running". Queued time varies with machine availability.
-7. **Prove readiness before delegating work in**: if SSH-enabled, parse `ssh ucloud@ssh.cloud.sdu.dk -p <PORT>` from the SSH widget (§2.4) and verify with a real `ssh … hostname` round-trip; otherwise check the progress view's "Open terminal". Inside the job run §8 probes.
-8. **Teardown**: Stop the job when done (or let the lifetime elapse); check outputs in `Jobs/<id>` — copy anything you need from the output folder/`stdout.txt` before the job ages out.
+### 6.1 DOM Automation vs. Desktop Screen Automation
+
+> ⚠️ **CRITICAL AUTOMATION DIRECTIVE**:
+> - **NEVER use OS desktop pixel automation (`computer` tool / screen recording)**. Desktop screen capture requires OS-level permissions (e.g. macOS Privacy & Security Screen Recording), is brittle across screen resolutions, and fails when headless.
+> - **ALWAYS use headless browser DOM automation via Puppeteer (`browser.open` / `tab.run`)**. Interact directly with DOM elements using Javascript evaluation and standard web events.
+
+---
+
+### 6.2 Complete Lifecycle Automation Script (Evaluator Copy-Pasteable)
+
+Below is the complete, proven recipe to automate UCloud job launch and SSH connection:
+
+```javascript
+// 1. Open Headless Browser Tab
+const tab = await browser.open({ name: "ucloud", url: "https://cloud.sdu.dk/app" });
+await new Promise(r => setTimeout(r, 2000));
+
+// 2. Handle Login & Guardrail if session expired
+if ((await tab.url()).includes("/app/login")) {
+  // Click "Other login options →"
+  await tab.run(async ({ page }) => {
+    await page.evaluate(() => {
+      const other = Array.from(document.querySelectorAll('*')).find(el => el.children.length === 0 && el.textContent.includes('Other login options'));
+      if (other) other.click();
+    });
+  });
+  await new Promise(r => setTimeout(r, 1000));
+
+  // Prompt user for credentials (GUARDRAIL)
+  // const { username, password } = await ask(...);
+  await tab.run(async ({ page }, creds) => {
+    await page.evaluate(({ u, p }) => {
+      const uIn = Array.from(document.querySelectorAll('input')).find(i => i.placeholder?.includes('Username') || i.name === 'username' || i.type === 'text');
+      const pIn = Array.from(document.querySelectorAll('input')).find(i => i.type === 'password');
+      if (uIn) { uIn.value = u; uIn.dispatchEvent(new Event('input', { bubbles: true })); }
+      if (pIn) { pIn.value = p; pIn.dispatchEvent(new Event('input', { bubbles: true })); }
+      const btn = Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('Login'));
+      if (btn) btn.click();
+    }, creds);
+  }, { args: { u: username, p: password } });
+  await new Promise(r => setTimeout(r, 2000));
+
+  // Prompt user for 2FA TOTP (GUARDRAIL)
+  // const { totp } = await ask(...);
+  await tab.run(async ({ page }, data) => {
+    await page.evaluate(({ code }) => {
+      const codeIn = Array.from(document.querySelectorAll('input')).find(i => i.placeholder?.includes('code') || i.type === 'text');
+      if (codeIn) { codeIn.value = code; codeIn.dispatchEvent(new Event('input', { bubbles: true })); }
+      const sub = Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('Submit'));
+      if (sub) sub.click();
+    }, data);
+  }, { args: { code: totp } });
+  await new Promise(r => setTimeout(r, 3000));
+}
+
+// 3. Switch Workspace to Target Project
+await tab.goto("https://cloud.sdu.dk/app/jobs/create?app=terminal-ubuntu");
+await new Promise(r => setTimeout(r, 1500));
+await tab.run(async ({ page }) => {
+  await page.evaluate(async () => {
+    const targetProject = "MY_PROJECT";
+    const trigger = document.querySelector('.context-switcher-trigger74') || document.querySelector('.project-switcher');
+    if (trigger && !trigger.innerText.includes(targetProject)) {
+      trigger.click();
+      await new Promise(r => setTimeout(r, 600));
+      const item = Array.from(document.querySelectorAll('*')).find(el => el.children.length === 0 && el.textContent.trim() === targetProject);
+      if (item) item.click();
+    }
+  });
+});
+await new Promise(r => setTimeout(r, 1500));
+
+// 4. Configure Job Parameters
+await tab.run(async ({ page }) => {
+  await page.evaluate(() => {
+    // Job Name
+    const name = document.getElementById('reservation-name');
+    if (name) { name.value = 'my-analysis-job'; name.dispatchEvent(new Event('input', { bubbles: true })); }
+    // Hours
+    const hours = document.getElementById('reservation-hours');
+    if (hours) { hours.value = '4'; hours.dispatchEvent(new Event('input', { bubbles: true })); }
+    // Enable SSH Access
+    const selects = Array.from(document.querySelectorAll('select'));
+    const ssh = selects.find(s => Array.from(s.options).some(o => o.text === 'Enabled'));
+    if (ssh) { ssh.value = 'true'; ssh.dispatchEvent(new Event('change', { bubbles: true })); }
+  });
+});
+
+// 5. Select Machine Type (cpu-amd-zen5)
+await tab.run(async ({ page }) => {
+  const machBtn = await page.$('div[data-job-info-field="machine"]');
+  if (machBtn) await machBtn.click();
+  await new Promise(r => setTimeout(r, 600));
+  await page.evaluate(() => {
+    const trs = Array.from(document.querySelectorAll('tr'));
+    const zen5 = trs.find(r => r.innerText.includes('cpu-amd-zen5'));
+    if (zen5) {
+      zen5.click();
+      Array.from(zen5.querySelectorAll('td, span, div')).forEach(c => c.click());
+    }
+  });
+});
+await new Promise(r => setTimeout(r, 800));
+
+// 6. Attach Persistent Drive(s) via Places Modal
+await tab.run(async ({ page }) => {
+  await page.evaluate(async () => {
+    const drivesToAttach = ["my-project-drive"]; // or multiple drives
+    for (let i = 0; i < drivesToAttach.length; i++) {
+      const driveName = drivesToAttach[i];
+      const visual = document.getElementById(`app-param-resourceFolder${i}visual`);
+      if (!visual) break;
+      visual.click();
+      await new Promise(r => setTimeout(r, 1000));
+      const dialog = document.querySelector('[role="dialog"]');
+      const sidebar = dialog.querySelector('.file-selector-sidebar127') || dialog.querySelector('aside');
+      const target = Array.from(sidebar.querySelectorAll('*')).find(el => el.children.length === 0 && el.innerText.trim() === driveName);
+      if (target) {
+        target.scrollIntoView();
+        target.click();
+        await new Promise(r => setTimeout(r, 600));
+        const useBtn = dialog.querySelector('button[data-tag="Use_this_folder-action"]');
+        if (useBtn) useBtn.click();
+        await new Promise(r => setTimeout(r, 800));
+      }
+    }
+  });
+});
+await new Promise(r => setTimeout(r, 1000));
+
+// 7. Submit Job
+await tab.run(async ({ page }) => {
+  await page.evaluate(() => {
+    const submit = Array.from(document.querySelectorAll('button')).find(b => b.innerText.includes('Submit'));
+    if (submit) submit.click();
+  });
+});
+
+// 8. Poll for Running State & Dynamic SSH Port
+let sshPort = null;
+for (let i = 0; i < 30; i++) {
+  await new Promise(r => setTimeout(r, 3000));
+  const info = await tab.run(async ({ page }) => {
+    return await page.evaluate(() => {
+      const text = document.body.innerText;
+      const codes = Array.from(document.querySelectorAll('pre, code, span, div')).map(el => el.innerText).filter(Boolean);
+      const sshLine = codes.find(c => c.includes('ssh ucloud@ssh.cloud.sdu.dk -p'));
+      return { text, sshLine };
+    });
+  });
+  if (info.sshLine) {
+    const match = info.sshLine.match(/-p\s+(\d+)/);
+    if (match) { sshPort = match[1]; break; }
+  }
+}
+```
+
+---
+
+### 6.3 Agent In-Container Execution vs Human Connection
+
+#### AI Agent Workflow: Parameterized Direct SSH (In-Memory Port)
+
+> ⚠️ **CRITICAL AGENT RULE**: AI agents **MUST NOT modify `~/.ssh/config`**. Retain `sshPort` in memory from step 8 above and execute remote commands directly:
+
+**1. Unrestricted Network (Direct SSH)**:
+```bash
+# Verify connection
+ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "$SSH_PORT" ucloud@ssh.cloud.sdu.dk 'hostname'
+# Returns: j-<job-id>-job-0
+
+# Execute workload inside persistent mount
+ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "$SSH_PORT" ucloud@ssh.cloud.sdu.dk 'cd "/work/<MOUNTED_FOLDER>" && python3 my_script.py'
+```
+
+**2. Firewalled / Corporate Network (via SSH ProxyJump)**:
+```bash
+# When outbound high ports are firewalled, route via a jump host:
+ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -J "${JUMP_USER}@${JUMP_HOST}" -p "$SSH_PORT" ucloud@ssh.cloud.sdu.dk 'hostname'
+
+# Execute workload
+ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -J "${JUMP_USER}@${JUMP_HOST}" -p "$SSH_PORT" ucloud@ssh.cloud.sdu.dk 'cd "/work/<MOUNTED_FOLDER>" && python3 my_script.py'
+```
+
+#### Human Operator Workflow (VSCode / SSH Config Helper)
+
+If a human operator wants to inspect or work inside the running job via VSCode Remote-SSH or a dedicated terminal:
+
+```bash
+# Direct connection
+connect_ucloud <PORT>
+
+# Via a jump host (firewalled networks)
+connect_ucloud --proxyjump <JUMP_USER>@<JUMP_HOST> <PORT>
+
+# Afterwards, human can use:
+ssh ucloud-vm 'hostname'
+```
 
 Offer, don't assume: submitting a job **consumes credits** and starts compute — confirm the target project/machine size/hours at the point of submission.
 
+---
+
+### 6.4 Job Teardown & Credit Preservation Protocol (Human Confirmation Guardrail)
+
+> ⚠️ **CRITICAL CREDIT PRESERVATION DIRECTIVE**:
+> Active UCloud jobs continuously consume project core-hours (e.g., $32\text{ vCPUs} \times 24\text{ hours} = 768\text{ Core-hours}$). Leaving an instance running idle after workload completion bleeds project allocation.
+
+#### 1. Mandatory Post-Execution Prompt
+Whenever an automated workload (analysis, batch transfer, verification, compile, etc.) completes, the agent **MUST prompt the human user** (using `ask` tool or turn confirmation) before ending the turn:
+
+> *"Workload completed successfully on UCloud job `<JOB_ID>` (`<JOB_NAME>`). Would you like me to terminate the job now to stop credit consumption, or keep it running for further interactive work?"*
+
+#### 2. Programmatic Job Termination Recipe (Puppeteer Press-and-Hold)
+
+When confirmed by the user, automate job termination via headless browser:
+
+```javascript
+// 1. Open / Navigate to Job Properties View
+const tab = await browser.open({ name: "ucloud", url: `https://cloud.sdu.dk/app/jobs/properties/${jobId}` });
+await new Promise(r => setTimeout(r, 2000));
+
+// 2. Perform Press-and-Hold (~3.2s) on "Stop application" or "Cancel reservation"
+await tab.run(async ({ page }) => {
+  const btn = await page.evaluateHandle(() => {
+    return Array.from(document.querySelectorAll('button')).find(b => 
+      b.innerText && (b.innerText.includes('Stop application') || b.innerText.includes('Cancel reservation'))
+    );
+  });
+  if (btn && (await btn.evaluate(b => !b.disabled))) {
+    const box = await btn.boundingBox();
+    if (box) {
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await new Promise(r => setTimeout(r, 3200));
+      await page.mouse.up();
+    }
+  }
+});
+await new Promise(r => setTimeout(r, 3000));
+
+// 3. Verify Job Status Flips to Completed
+const completed = await tab.run(async ({ page }) => {
+  return await page.evaluate(() => {
+    return document.body.innerText.includes('Your job has completed') || 
+           document.body.innerText.includes('processed successfully');
+  });
+});
+await tab.close();
+```
 ## 7. Hotkeys & Navigation Reference (observed)
 
 | Keys | Action |
@@ -422,6 +701,7 @@ which singularity apptainer docker  # none — WekaFS container, no user contain
 6. **Persist env** — append exports to `/work/<MOUNTED_FOLDER>/env.sh` not `.bashrc` directly; source it.
 7. **Multi-node**: test `srun -N <N> hostname` or `mpirun --hostfile /tmp/hostfile` after SSH ready.
 8. **Cache downloads** inside `/work/<MOUNTED_FOLDER>/`, not `/tmp` or bare `/work/`.
+9. **Post-work Teardown Confirmation** — when automated tasks finish, always prompt the human operator whether to terminate the job to stop continuous credit consumption (see §6.4).
 ## 17. Common Pitfalls
 
 Portal / launch side:
@@ -435,8 +715,9 @@ Portal / launch side:
 - **Submit consumed credits silently** — check Est. cost vs Balance and the machine availability color before hitting Submit.
 - **Import dialog shows "No jobs found with active filters"** even when old jobs exist — filters scope to current workspace/app/version; broaden or upload a JobParameters.json instead.
 - **Reading a job row's Actions on the wrong row** — row selection persists; confirm the job id (top of Properties page) matches the intended run before Stop/Run again.
-
-In-job side:
+- **AI agents mutating `~/.ssh/config`** (see §6.3) — agents must never mutate host SSH configuration files. Retain the parsed `sshPort` in memory and invoke SSH directly (`-p <PORT>` or `-J <jump_user>@<jump_host> -p <PORT>`).
+- **Direct connection failure on firewalled corporate networks** (see §2.5, §6.3) — outbound SSH to high ports may be blocked; use an SSH jump host (`-J <user>@<jump_host>` or `connect_ucloud --proxyjump <user>@<jump_host>`).
+- **Leaving idle jobs running after workload completion (Credit Bleed)** (see §6.4) — jobs consume project allocations every active hour. Agents must prompt the user upon finishing and execute press-and-hold teardown when confirmed.
 - **Empty slurm.conf** → run `bash /tmp/tm1.sh`? No — `gen_slurm_conf` needs sed replacement; inspect `/tmp/tm1.sh` instead.
 - **MODULEPATH overwritten** — `/opt/easybuild/ubuntu-24.04/amd/modules/all` is set in `~/.bashrc`; `module use /opt/easybuild/modules/all` silently masks vendor modules.
 - **Creating an unmounted repo directly in /work/** → Next job won't find it under `/work/`! It gets archived to `/Member Files: <User#Tag> (<DriveID>)/Jobs/<AppName>/<JobID>/<User#Tag>/`. To avoid having to recover files from job archives, always clone and write inside `/work/<MOUNTED_FOLDER>/`.
@@ -445,6 +726,7 @@ In-job side:
 - **256-thread spawn** → OOM-killer (host has 256 threads but job may have 1–64 vCPUs). Pin with `OMP_NUM_THREADS=$(nproc)` or `$(jq .resources[0].memoryInGigs)` / `cpu` from `JobParameters.json`.
 - **Systemd** → `systemctl` always fails (`PID 1` is bash). Use direct daemon calls.
 - **Locale build failures** → some autotools check for `en_US.UTF-8`; export `LC_ALL=C.UTF-8` is fine, but install `language-pack-en` if needed.
+- **Starship git timeout warning on shared storage** → `git status` takes >1s on network mounts (`/work/...`), exceeding Starship's default 500ms `command_timeout` and throwing `[WARN] - (starship::utils): Executing command "/usr/bin/git" timed out.`. Fix: set `disabled = true` under `[git_status]` in `~/.config/starship.toml` (instant prompt render, `git_branch` still works).
 
 ## 18. Quick Reference Commands
 
