@@ -9,9 +9,9 @@
 # Key Features:
 #   1. Installs modern CLI tools: starship, fastfetch, eza, bat, git, tmux, uv.
 #   2. Installs Docker engine, bubblewrap/socat, and configures non-root Docker permissions.
-#   3. Installs Node.js 22, agent CLIs (Claude Code, Pi, OMP, Herdr) on local ext4,
-#      the `agy-ide` Remote-SSH CLI wrapper, and targeted AppArmor userns profiles
-#      for coding-agent sandboxes.
+#   3. Installs Node.js 22, agent CLIs (Claude Code, Grok Build, Pi, OMP, Herdr)
+#      on local ext4, the `agy-ide` Remote-SSH CLI wrapper, and targeted AppArmor
+#      userns profiles for coding-agent sandboxes.
 #   4. Installs Ghostty terminfo to eliminate "unknown terminal type" errors.
 #   5. Wires shared Git credentials and AI tokens from the persistent drive (/work/*)
 #      without compromising local SSD execution speeds (Option B clean separation).
@@ -139,7 +139,7 @@ if ! command -v uv >/dev/null 2>&1 && [ ! -f "$TARGET_HOME/.local/bin/uv" ]; the
 fi
 
 # ------------------------------------------------------------------------------
-# 3. Agent CLIs (Claude Code, OMP, Pi, Herdr) on Local SSD
+# 3. Agent CLIs (Claude Code, Grok Build, OMP, Pi, Herdr) on Local SSD
 # ------------------------------------------------------------------------------
 echo -e "\n${YELLOW}[3/7] Setting up native Agent CLIs on local SSD...${NC}"
 
@@ -151,6 +151,17 @@ echo -e "\n${YELLOW}[3/7] Setting up native Agent CLIs on local SSD...${NC}"
 if ! command -v claude >/dev/null 2>&1 && [ ! -f "$TARGET_HOME/.local/bin/claude" ]; then
     echo -e "${CYAN}Installing Claude Code CLI (native)...${NC}"
     curl -fsSL https://claude.ai/install.sh | env HOME="$TARGET_HOME" CLAUDE_INSTALL_ALLOW_SUDO=1 bash
+fi
+
+# Grok Build CLI (xAI native binary in ~/.grok/bin, symlinked into ~/.local/bin;
+# SHELL="" skips the installer's rc-file mutation since step 6 regenerates
+# ~/.bashrc and ~/.zshrc with ~/.grok/bin and completions wired in)
+if ! command -v grok >/dev/null 2>&1 \
+    && [ ! -x "$TARGET_HOME/.grok/bin/grok" ] \
+    && [ ! -x "$TARGET_HOME/.local/bin/grok" ]; then
+    echo -e "${CYAN}Installing Grok Build CLI (native)...${NC}"
+    curl -fsSL https://x.ai/cli/install.sh \
+        | env HOME="$TARGET_HOME" PATH="$TARGET_HOME/.local/bin:$PATH" SHELL="" bash
 fi
 
 # Node.js 22 with the npm that ships in the official tarball. Ubuntu's separate
@@ -178,7 +189,7 @@ install_node_prefix() {
     rm -rf "$tmp"
 }
 install_node_prefix
-export PATH="$TARGET_HOME/.bun/bin:$TARGET_HOME/.local/bin:$PATH"
+export PATH="$TARGET_HOME/.bun/bin:$TARGET_HOME/.grok/bin:$TARGET_HOME/.local/bin:$PATH"
 
 # Fold a SQLite file (including its WAL) into a standalone database on ext4.
 copy_sqlite() {
@@ -722,7 +733,7 @@ HISTSIZE=5000
 HISTFILESIZE=10000
 
 # Local high-speed paths (ahead of any network mounts)
-export PATH="\$HOME/.bun/bin:\$HOME/.local/bin:/usr/local/bin:\$PATH"
+export PATH="\$HOME/.bun/bin:\$HOME/.grok/bin:\$HOME/.local/bin:/usr/local/bin:\$PATH"
 # Keep Ghostty's identity only when the client actually is Ghostty.
 if [ "\$TERM" = "xterm-ghostty" ]; then
     export TERM_PROGRAM="\${TERM_PROGRAM:-ghostty}"
@@ -804,8 +815,26 @@ fi
 eval "\$(starship init ${shell_name})"
 RC_EOF
 
+    if [ "$shell_name" = "bash" ]; then
+        cat << 'BASH_EOF' >> "$rc_file"
+
+# Grok Build CLI completions
+[[ -r "$HOME/.grok/completions/bash/grok.bash" ]] && source "$HOME/.grok/completions/bash/grok.bash"
+[[ -r "$HOME/.grok/completions/bash/gork.bash" ]] && source "$HOME/.grok/completions/bash/gork.bash"
+BASH_EOF
+    fi
+
     if [ "$shell_name" = "zsh" ]; then
         cat << 'ZSH_EOF' >> "$rc_file"
+
+# Grok Build CLI completions
+if [ -d "$HOME/.grok/completions/zsh" ]; then
+    fpath=("$HOME/.grok/completions/zsh" $fpath)
+    autoload -Uz compinit && compinit -C
+    if [[ -s "$HOME/.grok/completions/zsh/_gork" ]] && (( ${+functions[compdef]} )); then
+        autoload -Uz _gork && compdef _gork gork
+    fi
+fi
 
 # Shift+Enter inserts a newline without submitting in zsh
 bindkey '^[[13;2u' self-insert-unmeta 2>/dev/null || true
@@ -825,6 +854,7 @@ if [ "$(id -u)" -eq 0 ] && [ "$TARGET_USER" != "root" ]; then
         "$TARGET_HOME/.omp" \
         "$TARGET_HOME/.pi" \
         "$TARGET_HOME/.bun" \
+        "$TARGET_HOME/.grok" \
         "$TARGET_HOME/.bashrc" \
         "$TARGET_HOME/.zshrc" \
         "$TARGET_HOME/.inputrc" 2>/dev/null || true
@@ -841,6 +871,7 @@ echo -e "  • ${CYAN}npm${NC}:      $(npm -v 2>/dev/null || echo 'N/A')"
 echo -e "  • ${CYAN}uv${NC}:       $(uv --version 2>/dev/null || "$TARGET_HOME/.local/bin/uv" --version 2>/dev/null || echo 'N/A')"
 echo -e "  • ${CYAN}Docker${NC}:   $(docker --version 2>/dev/null || echo 'N/A')"
 echo -e "  • ${CYAN}Claude${NC}:   $(claude --version 2>/dev/null || "$TARGET_HOME/.local/bin/claude" --version 2>/dev/null || echo 'N/A')"
+echo -e "  • ${CYAN}Grok${NC}:     $(grok --version 2>/dev/null || "$TARGET_HOME/.grok/bin/grok" --version 2>/dev/null || "$TARGET_HOME/.local/bin/grok" --version 2>/dev/null || echo 'N/A')"
 echo -e "  • ${CYAN}OMP${NC}:      $(omp --version 2>/dev/null || "$TARGET_HOME/.local/bin/omp" --version 2>/dev/null || echo 'N/A')"
 echo -e "  • ${CYAN}Herdr${NC}:     $(herdr --version 2>/dev/null || "$TARGET_HOME/.local/bin/herdr" --version 2>/dev/null || echo 'N/A')"
 echo -e "  • ${CYAN}agy-ide${NC}:  $([ -x "$TARGET_HOME/.local/bin/agy-ide" ] && echo "$TARGET_HOME/.local/bin/agy-ide (Remote-SSH wrapper)" || echo 'N/A')"
