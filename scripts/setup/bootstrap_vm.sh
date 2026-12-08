@@ -10,7 +10,8 @@
 #   1. Installs modern CLI tools: starship, fastfetch, eza, bat, git, tmux, uv.
 #   2. Installs Docker engine, bubblewrap/socat, and configures non-root Docker permissions.
 #   3. Installs Node.js 22, agent CLIs (Claude Code, Pi, OMP, Herdr) on local ext4,
-#      and targeted AppArmor userns profiles for coding-agent sandboxes.
+#      the `agy-ide` Remote-SSH CLI wrapper, and targeted AppArmor userns profiles
+#      for coding-agent sandboxes.
 #   4. Installs Ghostty terminfo to eliminate "unknown terminal type" errors.
 #   5. Wires shared Git credentials and AI tokens from the persistent drive (/work/*)
 #      without compromising local SSD execution speeds (Option B clean separation).
@@ -363,6 +364,101 @@ if [ -n "$MOUNTED_DIR" ] && [ ! -d "$MOUNTED_DIR/.tmux" ]; then
     echo -e "${CYAN}Cloning Oh My Tmux into persistent storage...${NC}"
     git clone -q https://github.com/gpakosz/.tmux.git "$MOUNTED_DIR/.tmux"
 fi
+
+# Antigravity IDE Remote-SSH CLI wrapper (~/.local/bin/agy-ide).
+# Exposes ~/.antigravity-ide-server/bin/<ver>/bin/remote-cli/agy-ide on PATH so
+# `agy-ide <path>` works from any terminal (SSH, Ghostty, tmux, Herdr) by
+# dynamically resolving the newest active Antigravity IDE IPC socket without
+# colliding with VS Code or Cursor sockets.
+cat << 'AGY_IDE_EOF' > "$TARGET_HOME/.local/bin/agy-ide"
+#!/usr/bin/env bash
+set -euo pipefail
+
+SERVER_ROOT="${HOME}/.antigravity-ide-server/bin"
+
+find_latest_cli() {
+  local latest=""
+  local latest_mtime=0
+  local cli mtime
+  for cli in "${SERVER_ROOT}"/*/bin/remote-cli/agy-ide; do
+    [[ -x "$cli" ]] || continue
+    mtime=$(stat -c %Y "$cli" 2>/dev/null || echo 0)
+    if (( mtime >= latest_mtime )); then
+      latest_mtime=$mtime
+      latest=$cli
+    fi
+  done
+  printf '%s' "$latest"
+}
+
+# Given a PID, print the matching remote-cli/agy-ide path if the PID belongs to
+# ~/.antigravity-ide-server; otherwise return 1.
+pid_to_agy_cli() {
+  local pid="$1"
+  local cmdline root cli
+  [[ -r "/proc/${pid}/cmdline" ]] || return 1
+  cmdline=$(tr '\0' '\n' < "/proc/${pid}/cmdline" 2>/dev/null || true)
+  root=$(printf '%s\n' "$cmdline" | sed -n "s#^\(${SERVER_ROOT}/[^/]*\)/.*#\1#p" | head -n 1)
+  [[ -n "$root" ]] || return 1
+  cli="${root}/bin/remote-cli/agy-ide"
+  if [[ -x "$cli" ]]; then
+    printf '%s' "$cli"
+    return 0
+  fi
+  return 1
+}
+
+best_sock=""
+best_cli=""
+best_mtime=-1
+current_hook="${VSCODE_IPC_HOOK_CLI:-}"
+current_hook_cli=""
+
+while IFS= read -r line; do
+  [[ "$line" == *"vscode-ipc-"*".sock"* ]] || continue
+  sock=$(awk '{print $5}' <<< "$line")
+  [[ -S "$sock" ]] || continue
+
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] || continue
+    if cli=$(pid_to_agy_cli "$pid"); then
+      if [[ -n "$current_hook" && "$sock" == "$current_hook" ]]; then
+        current_hook_cli="$cli"
+        break 2
+      fi
+      mtime=$(stat -c %Y "$sock" 2>/dev/null || echo 0)
+      if (( mtime >= best_mtime )); then
+        best_mtime=$mtime
+        best_sock="$sock"
+        best_cli="$cli"
+      fi
+      break
+    fi
+  done < <(grep -oE 'pid=[0-9]+' <<< "$line" | cut -d= -f2 || true)
+done < <(ss -Hxlpn 2>/dev/null || true)
+
+if [[ -n "$current_hook_cli" ]]; then
+  exec "$current_hook_cli" "$@"
+fi
+
+if [[ -n "$best_sock" ]]; then
+  export VSCODE_IPC_HOOK_CLI="$best_sock"
+  cli="${best_cli:-$(find_latest_cli)}"
+  exec "$cli" "$@"
+fi
+
+latest_cli=$(find_latest_cli)
+if [[ -z "$latest_cli" ]]; then
+  echo "agy-ide: Antigravity IDE remote server not found under ${SERVER_ROOT}." >&2
+  echo "Connect to this VM via Antigravity IDE Remote-SSH first." >&2
+else
+  echo "agy-ide: no active Antigravity IDE Remote-SSH session found on this VM." >&2
+  echo "Connect to this VM from Antigravity IDE first, then re-run 'agy-ide'." >&2
+fi
+exit 1
+AGY_IDE_EOF
+chmod +x "$TARGET_HOME/.local/bin/agy-ide"
+echo -e "${GREEN}✓ Installed agy-ide Remote-SSH wrapper at ~/.local/bin/agy-ide${NC}"
 
 # AppArmor user-namespace profiles for coding-agent sandboxes (Ubuntu 24.04+/26.04).
 # Ubuntu sets kernel.apparmor_restrict_unprivileged_userns=1 by default, which blocks
@@ -747,6 +843,7 @@ echo -e "  • ${CYAN}Docker${NC}:   $(docker --version 2>/dev/null || echo 'N/A
 echo -e "  • ${CYAN}Claude${NC}:   $(claude --version 2>/dev/null || "$TARGET_HOME/.local/bin/claude" --version 2>/dev/null || echo 'N/A')"
 echo -e "  • ${CYAN}OMP${NC}:      $(omp --version 2>/dev/null || "$TARGET_HOME/.local/bin/omp" --version 2>/dev/null || echo 'N/A')"
 echo -e "  • ${CYAN}Herdr${NC}:     $(herdr --version 2>/dev/null || "$TARGET_HOME/.local/bin/herdr" --version 2>/dev/null || echo 'N/A')"
+echo -e "  • ${CYAN}agy-ide${NC}:  $([ -x "$TARGET_HOME/.local/bin/agy-ide" ] && echo "$TARGET_HOME/.local/bin/agy-ide (Remote-SSH wrapper)" || echo 'N/A')"
 echo -e "  • ${CYAN}Starship${NC}: $(starship --version | head -n 1 2>/dev/null || echo 'N/A')"
 echo -e "  • ${CYAN}Neovim${NC}:    $(nvim --version | head -n 1 2>/dev/null || echo 'N/A')"
 
