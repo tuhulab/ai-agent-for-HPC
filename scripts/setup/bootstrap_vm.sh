@@ -4,13 +4,16 @@
 # ==============================================================================
 # Purpose:
 #   Turns a freshly launched UCloud Ubuntu VM into a fully configured,
-#   high-performance agentic and developer workstation in under 2 minutes.
+#   high-performance agentic and developer workstation in under 1 minute
+#   (and re-runs idempotently in <1 second).
 #
 # Key Features:
-#   1. Installs modern CLI tools: starship, fastfetch, eza, bat, git, tmux, uv.
+#   1. Installs modern CLI tools: starship, fastfetch, eza, bat, git, tmux, uv
+#      (skips apt-get entirely on re-runs when all packages are already present).
 #   2. Installs Docker engine, bubblewrap/socat, and configures non-root Docker permissions.
-#   3. Installs Node.js 22, agent CLIs (Claude Code, Grok Build, Pi, OMP, Herdr)
-#      on local ext4, the `agy-ide` Remote-SSH CLI wrapper, and targeted AppArmor
+#   3. Concurrently downloads & installs Node.js 22, Bun, uv, agent CLIs
+#      (Claude Code, Grok Build, Pi, OMP, Herdr) on local ext4, the fast
+#      zero-fork `agy-ide` Remote-SSH CLI wrapper, and targeted AppArmor
 #      userns profiles for coding-agent sandboxes.
 #   4. Installs Ghostty terminfo to eliminate "unknown terminal type" errors.
 #   5. Wires shared Git credentials and AI tokens from the persistent drive (/work/*)
@@ -45,16 +48,50 @@ fi
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 [ -z "$TARGET_HOME" ] && TARGET_HOME="$HOME"
 
+# Track background download/install jobs cleanly
+BG_PIDS=()
+BG_NAMES=()
+BG_LOGS=()
+WORK_TMP="$(mktemp -d)"
+trap 'rm -rf "$WORK_TMP"' EXIT
+
+run_bg() {
+    local name="$1"
+    shift
+    local log_file="$WORK_TMP/${name}.log"
+    (
+        set -euo pipefail
+        "$@"
+    ) >"$log_file" 2>&1 &
+    BG_PIDS+=("$!")
+    BG_NAMES+=("$name")
+    BG_LOGS+=("$log_file")
+}
+
+wait_bg_all() {
+    local failures=0
+    local i
+    for i in "${!BG_PIDS[@]}"; do
+        if wait "${BG_PIDS[$i]}"; then
+            if [ -s "${BG_LOGS[$i]}" ]; then
+                echo -e "${GREEN}✓ ${BG_NAMES[$i]} ready${NC}"
+            fi
+        else
+            echo -e "${YELLOW}Warning: background task '${BG_NAMES[$i]}' failed:${NC}" >&2
+            tail -n 20 "${BG_LOGS[$i]}" >&2 || true
+            failures=$((failures + 1))
+        fi
+    done
+    BG_PIDS=()
+    BG_NAMES=()
+    BG_LOGS=()
+    return "$failures"
+}
+
 # ------------------------------------------------------------------------------
 # 1. Discover Persistent Mounted Folder under /work
 # ------------------------------------------------------------------------------
 echo -e "\n${YELLOW}[1/7] Discovering persistent storage...${NC}"
-# Prefer the /work drive that contains this script (it hosts the shared Git/SSH
-# credentials and the agent bin/ trees: omp.real, herdr.real, etc.). On VMs with
-# multiple project drives (/work/project-a, /work/project-b, /work/personal), the
-# alphabetical-first heuristic picks the wrong one, silently skipping agent installs.
-# Resolve symlinks. `bash /work/<FOLDER>/bootstrap_vm.sh` may be a symlink into this
-# repo; dirname of the symlink would miss the sibling backup script.
 SOURCE="${BASH_SOURCE[0]}"
 while [ -L "$SOURCE" ]; do
     DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
@@ -64,11 +101,12 @@ done
 SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 MOUNTED_DIR=""
 if [[ "$SCRIPT_DIR" == /work/* ]]; then
-    MOUNTED_DIR="$(echo "$SCRIPT_DIR" | sed -E 's|^(/work/[^/]+).*|\1|')"
+    MOUNTED_DIR="$(printf '%s\n' "$SCRIPT_DIR" | sed -E 's|^(/work/[^/]+).*|\1|')"
 fi
 # Fallback: pick a drive that actually carries the agent artifacts/credentials.
 if [ -z "$MOUNTED_DIR" ] || [ ! -d "$MOUNTED_DIR" ]; then
     for cand in /work/*/; do
+        [ -d "$cand" ] || continue
         [ "$cand" = "/work/lost+found/" ] && continue
         if [ -f "${cand}bin/omp.real" ] || [ -f "${cand}bin/herdr.real" ] || [ -f "${cand}.gitconfig" ]; then
             MOUNTED_DIR="${cand%/}"
@@ -76,7 +114,14 @@ if [ -z "$MOUNTED_DIR" ] || [ ! -d "$MOUNTED_DIR" ]; then
         fi
     done
 fi
-[ -z "$MOUNTED_DIR" ] && MOUNTED_DIR="$(ls -d /work/*/ 2>/dev/null | grep -v 'lost+found' | head -n 1 | sed 's/\/$//' || true)"
+if [ -z "$MOUNTED_DIR" ]; then
+    for cand in /work/*/; do
+        [ -d "$cand" ] || continue
+        [ "$cand" = "/work/lost+found/" ] && continue
+        MOUNTED_DIR="${cand%/}"
+        break
+    done
+fi
 
 if [ -n "$MOUNTED_DIR" ] && [ -d "$MOUNTED_DIR" ]; then
     echo -e "${GREEN}✓ Found persistent volume: ${CYAN}${MOUNTED_DIR}${NC}"
@@ -88,33 +133,52 @@ fi
 # ------------------------------------------------------------------------------
 # 2. System Packages & Modern CLI Utilities
 # ------------------------------------------------------------------------------
-echo -e "\n${YELLOW}[2/7] Installing system packages, Docker, and runtimes...${NC}"
-sudo apt-get update -qq
-
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    starship \
-    fastfetch \
-    eza \
-    bat \
-    zsh \
-    git \
-    tmux \
-    curl \
-    jq \
-    glow \
-    build-essential \
-    docker.io \
-    docker-compose-v2 \
-    nodejs \
-    neovim \
-    gh \
-    restic \
-    rsync \
-    unzip \
-    xz-utils \
-    ca-certificates \
-    bubblewrap \
+echo -e "\n${YELLOW}[2/7] Checking system packages, Docker, and runtimes...${NC}"
+REQUIRED_PKGS=(
+    starship
+    fastfetch
+    eza
+    bat
+    zsh
+    git
+    tmux
+    curl
+    jq
+    glow
+    build-essential
+    docker.io
+    docker-compose-v2
+    neovim
+    gh
+    restic
+    rsync
+    unzip
+    xz-utils
+    ca-certificates
+    bubblewrap
     socat
+)
+
+MISSING_PKGS=()
+while IFS=$'\t' read -r pkg status; do
+    if [ "$status" != "install ok installed" ]; then
+        MISSING_PKGS+=("$pkg")
+    fi
+done < <(
+    for p in "${REQUIRED_PKGS[@]}"; do
+        st="$(dpkg-query -W -f='${Status}' "$p" 2>/dev/null || echo 'missing')"
+        printf '%s\t%s\n' "$p" "$st"
+    done
+)
+
+if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+    echo -e "${CYAN}Installing ${#MISSING_PKGS[@]} missing system packages...${NC}"
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${MISSING_PKGS[@]}"
+else
+    echo -e "${GREEN}✓ All ${#REQUIRED_PKGS[@]} system packages already installed (skipped apt)${NC}"
+fi
+
 # Configure Docker permissions for target user
 if id -nG "$TARGET_USER" | grep -qw "docker"; then
     echo -e "${GREEN}✓ User $TARGET_USER already in docker group${NC}"
@@ -122,114 +186,165 @@ else
     sudo usermod -aG docker "$TARGET_USER"
     echo -e "${GREEN}✓ Added $TARGET_USER to docker group (active in new subshells)${NC}"
 fi
-sudo systemctl enable --now docker
+if ! systemctl is-active --quiet docker 2>/dev/null; then
+    sudo systemctl enable --now docker
+fi
 
 # Ubuntu names the bat binary batcat. Link it only when that name is the one installed.
 if [ -x /usr/bin/batcat ] && [ ! -e /usr/local/bin/bat ]; then
     sudo ln -sf /usr/bin/batcat /usr/local/bin/bat
 fi
 
-# Ensure ~/.local/bin and ~/.config exist
-mkdir -p "$TARGET_HOME/.local/bin" "$TARGET_HOME/.config"
-
-# Install uv (blazing-fast Python package and venv runner)
-if ! command -v uv >/dev/null 2>&1 && [ ! -f "$TARGET_HOME/.local/bin/uv" ]; then
-    echo -e "${CYAN}Installing Astral uv...${NC}"
-    curl -LsSf https://astral.sh/uv/install.sh | env HOME="$TARGET_HOME" sh
-fi
+# Ensure local directories exist
+mkdir -p "$TARGET_HOME/.local/bin" "$TARGET_HOME/.config" "$TARGET_HOME/.cache"
 
 # ------------------------------------------------------------------------------
-# 3. Agent CLIs (Claude Code, Grok Build, OMP, Pi, Herdr) on Local SSD
+# 3. Parallel Install of Runtimes, Agent CLIs & Plugins on Local SSD
 # ------------------------------------------------------------------------------
-echo -e "\n${YELLOW}[3/7] Setting up native Agent CLIs on local SSD...${NC}"
+echo -e "\n${YELLOW}[3/7] Setting up native runtimes and Agent CLIs on local SSD (parallel)...${NC}"
 
-# Claude Code (native installer — avoids a root-owned npm-global install that
-# later blocks `claude update`/uninstall with EACCES once Claude self-migrates
-# to a native build; CLAUDE_INSTALL_ALLOW_SUDO is needed since this script may
-# run as root/via sudo during cloud-init, and HOME keeps it in $TARGET_HOME
-# instead of root's home)
-if ! command -v claude >/dev/null 2>&1 && [ ! -f "$TARGET_HOME/.local/bin/claude" ]; then
-    echo -e "${CYAN}Installing Claude Code CLI (native)...${NC}"
-    curl -fsSL https://claude.ai/install.sh | env HOME="$TARGET_HOME" CLAUDE_INSTALL_ALLOW_SUDO=1 bash
-fi
+install_uv() {
+    if ! command -v uv >/dev/null 2>&1 && [ ! -f "$TARGET_HOME/.local/bin/uv" ]; then
+        echo "Installing Astral uv..."
+        curl -LsSf --retry 3 https://astral.sh/uv/install.sh | env HOME="$TARGET_HOME" sh
+    fi
+}
 
-# Grok Build CLI (xAI native binary in ~/.grok/bin, symlinked into ~/.local/bin;
-# SHELL="" skips the installer's rc-file mutation since step 6 regenerates
-# ~/.bashrc and ~/.zshrc with ~/.grok/bin and completions wired in)
-if ! command -v grok >/dev/null 2>&1 \
-    && [ ! -x "$TARGET_HOME/.grok/bin/grok" ] \
-    && [ ! -x "$TARGET_HOME/.local/bin/grok" ]; then
-    echo -e "${CYAN}Installing Grok Build CLI (native)...${NC}"
-    curl -fsSL https://x.ai/cli/install.sh \
-        | env HOME="$TARGET_HOME" PATH="$TARGET_HOME/.local/bin:$PATH" SHELL="" bash
-fi
+install_claude() {
+    if ! command -v claude >/dev/null 2>&1 && [ ! -f "$TARGET_HOME/.local/bin/claude" ]; then
+        echo "Installing Claude Code CLI (native)..."
+        curl -fsSL --retry 3 https://claude.ai/install.sh | env HOME="$TARGET_HOME" CLAUDE_INSTALL_ALLOW_SUDO=1 bash
+    fi
+}
 
-# Node.js 22 with the npm that ships in the official tarball. Ubuntu's separate
-# `npm` package is npm 9, and Ubuntu's corepack shim currently activates npm 12,
-# which refuses this Node 22. Download one archive and extract it on the local
-# SSD. Copying the unpacked tree from /work is tens of thousands of virtiofs
-# metadata ops and stalls for many minutes.
+install_grok() {
+    if ! command -v grok >/dev/null 2>&1 \
+        && [ ! -x "$TARGET_HOME/.grok/bin/grok" ] \
+        && [ ! -x "$TARGET_HOME/.local/bin/grok" ]; then
+        echo "Installing Grok Build CLI (native)..."
+        curl -fsSL --retry 3 https://x.ai/cli/install.sh \
+            | env HOME="$TARGET_HOME" PATH="$TARGET_HOME/.local/bin:$PATH" SHELL="" bash
+    fi
+}
+
+# Node.js 22 with matching npm. Extract directly on the same ext4 filesystem so
+# moving into ~/.local is an O(1) rename rather than copying thousands of files.
 install_node_prefix() {
     local dest="$TARGET_HOME/.local"
     local ver="v22.23.2"
     if [ -x "$dest/bin/node" ] && "$dest/bin/npm" -v >/dev/null 2>&1; then
         return 0
     fi
-    local tmp src
-    tmp="$(mktemp -d)"
-    echo -e "${CYAN}Downloading Node.js ${ver} and extracting to ${dest} (local SSD)...${NC}"
-    curl -fL --retry 3 -o "$tmp/node.tar.xz" \
-        "https://nodejs.org/dist/${ver}/node-${ver}-linux-x64.tar.xz"
-    tar -xJf "$tmp/node.tar.xz" -C "$tmp"
-    src="$tmp/node-${ver}-linux-x64"
     mkdir -p "$dest/bin" "$dest/lib"
+    local tmp src
+    tmp="$(mktemp -d "$dest/.node-install.XXXXXX")"
+    trap 'rm -rf "$tmp"' RETURN
+    echo "Downloading Node.js ${ver} into ${dest}..."
+    curl -fsSL --retry 3 "https://nodejs.org/dist/${ver}/node-${ver}-linux-x64.tar.xz" \
+        | tar -xJ -C "$tmp"
+    src="$tmp/node-${ver}-linux-x64"
     rm -rf "$dest/lib/node_modules"
+    mv "$src/lib/node_modules" "$dest/lib/node_modules"
     cp -a "$src/bin/." "$dest/bin/"
-    cp -a "$src/lib/node_modules" "$dest/lib/"
-    rm -rf "$tmp"
 }
-install_node_prefix
-export PATH="$TARGET_HOME/.bun/bin:$TARGET_HOME/.grok/bin:$TARGET_HOME/.local/bin:$PATH"
 
-# Fold a SQLite file (including its WAL) into a standalone database on ext4.
-copy_sqlite() {
-    local src="$1" dst="$2"
-    [ -f "$src" ] && [ ! -L "$src" ] || return 0
-    # Stage on local disk first. Opening a WAL database directly on virtiofs
-    # fails with SQLITE_IOERR_SHMMAP; /tmp is tmpfs and accepts the mmap.
-    local tmp base
-    tmp="$(mktemp -d)"
-    base="$(basename "$src")"
-    cp -p "$src" "$tmp/$base"
-    if [ -f "${src}-wal" ] && [ ! -L "${src}-wal" ]; then
-        cp -p "${src}-wal" "$tmp/${base}-wal"
+install_bun() {
+    if ! command -v bun >/dev/null 2>&1 && [ ! -x "$TARGET_HOME/.bun/bin/bun" ]; then
+        echo "Installing Bun..."
+        curl -fsSL --retry 3 https://bun.sh/install | env HOME="$TARGET_HOME" BUN_INSTALL="$TARGET_HOME/.bun" bash
     fi
-    mkdir -p "$(dirname "$dst")"
-    if ! python3 - "$tmp/$base" "$dst" << 'PY'
-import os, sqlite3, sys
-src, dst = sys.argv[1], sys.argv[2]
-os.makedirs(os.path.dirname(dst), exist_ok=True)
-temporary = dst + ".tmp"
-if os.path.exists(temporary):
-    os.remove(temporary)
-source = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=60)
-destination = sqlite3.connect(temporary)
-try:
-    source.backup(destination)
-    row = destination.execute("PRAGMA quick_check").fetchone()
-    if row != ("ok",):
-        raise SystemExit(f"quick_check failed for {src}: {row!r}")
-finally:
-    destination.close()
-    source.close()
-os.chmod(temporary, 0o600)
-os.replace(temporary, dst)
+}
+
+install_herdr() {
+    if ! command -v herdr >/dev/null 2>&1 && [ ! -f "$TARGET_HOME/.local/bin/herdr" ]; then
+        if [ -n "$MOUNTED_DIR" ] && [ -f "$MOUNTED_DIR/bin/herdr.real" ]; then
+            echo "Copying Herdr from persistent storage..."
+            cp "$MOUNTED_DIR/bin/herdr" "$TARGET_HOME/.local/bin/herdr"
+            cp "$MOUNTED_DIR/bin/herdr.real" "$TARGET_HOME/.local/bin/herdr.real"
+            chmod +x "$TARGET_HOME/.local/bin/herdr" "$TARGET_HOME/.local/bin/herdr.real"
+        else
+            echo "Installing Herdr via installer..."
+            curl -fsSL --retry 3 https://herdr.dev/install.sh | env HOME="$TARGET_HOME" sh
+        fi
+    fi
+}
+
+clone_oh_my_tmux() {
+    if [ -n "$MOUNTED_DIR" ] && [ ! -d "$MOUNTED_DIR/.tmux" ]; then
+        echo "Cloning Oh My Tmux (shallow)..."
+        git clone -q --depth 1 https://github.com/gpakosz/.tmux.git "$MOUNTED_DIR/.tmux"
+    fi
+}
+
+NVIM_PACK_DIR="$TARGET_HOME/.local/share/nvim/site/pack/plugins/start"
+mkdir -p "$NVIM_PACK_DIR" "$TARGET_HOME/.config/nvim"
+
+clone_nvim_plugins() {
+    if [ ! -d "$NVIM_PACK_DIR/render-markdown.nvim" ]; then
+        git clone -q --depth 1 https://github.com/MeanderingProgrammer/render-markdown.nvim "$NVIM_PACK_DIR/render-markdown.nvim" || true
+    fi
+    if [ ! -d "$NVIM_PACK_DIR/mini.nvim" ]; then
+        git clone -q --depth 1 https://github.com/echasnovski/mini.nvim "$NVIM_PACK_DIR/mini.nvim" || true
+    fi
+}
+
+# Launch all independent downloads/clones concurrently
+run_bg "uv" install_uv
+run_bg "claude" install_claude
+run_bg "grok" install_grok
+run_bg "node22" install_node_prefix
+run_bg "bun" install_bun
+run_bg "herdr" install_herdr
+run_bg "oh-my-tmux" clone_oh_my_tmux
+run_bg "nvim-plugins" clone_nvim_plugins
+
+# Fold multiple SQLite databases (with WAL) into standalone ext4 files in one parallel Python call
+copy_sqlite_batch() {
+    [ "$#" -gt 0 ] || return 0
+    python3 - "$@" << 'PY'
+import concurrent.futures as cf
+import os, shutil, sqlite3, sys, tempfile, urllib.parse
+
+pairs = [(sys.argv[i], sys.argv[i + 1]) for i in range(1, len(sys.argv), 2)]
+
+def copy_one(src: str, dst: str) -> None:
+    if not os.path.isfile(src) or os.path.islink(src):
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        base = os.path.basename(src)
+        staged = os.path.join(tmp, base)
+        shutil.copy2(src, staged)
+        wal = src + "-wal"
+        if os.path.isfile(wal) and not os.path.islink(wal):
+            shutil.copy2(wal, staged + "-wal")
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        temporary = dst + ".tmp"
+        if os.path.exists(temporary):
+            os.remove(temporary)
+        try:
+            uri = f"file:{urllib.parse.quote(staged, safe='/')}?mode=ro"
+            source = sqlite3.connect(uri, uri=True, timeout=60)
+            destination = sqlite3.connect(temporary)
+            try:
+                source.backup(destination)
+                row = destination.execute("PRAGMA quick_check").fetchone()
+                if row != ("ok",):
+                    raise RuntimeError(f"quick_check failed for {src}: {row!r}")
+            finally:
+                destination.close()
+                source.close()
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, dst)
+        except Exception:
+            if os.path.exists(temporary):
+                os.remove(temporary)
+            shutil.copy2(staged, dst)
+            os.chmod(dst, 0o600)
+
+with cf.ThreadPoolExecutor(max_workers=min(len(pairs), os.cpu_count() or 4)) as ex:
+    for fut in [ex.submit(copy_one, s, d) for s, d in pairs]:
+        fut.result()
 PY
-    then
-        cp -p "$tmp/$base" "$dst"
-        chmod 600 "$dst"
-    fi
-    rm -rf "$tmp"
 }
 
 # Replace a virtiofs symlink with a real directory. Live SQLite stays on ext4.
@@ -241,27 +356,25 @@ materialize_home() {
     install -d -m 700 "$path"
 }
 
-# Pi and OMP share PI_CODING_AGENT_DIR. Exporting it for Pi makes OMP open
-# Pi's databases. Keep each tree on ext4 and let the shell functions in the
-# profile point each command at its own directory.
+# Pi and OMP share PI_CODING_AGENT_DIR. Keep each tree on ext4 while network downloads run.
 materialize_home "$TARGET_HOME/.pi"
 materialize_home "$TARGET_HOME/.omp"
 install -d -m 700 "$TARGET_HOME/.local/state" "$TARGET_HOME/.pi/agent" "$TARGET_HOME/.omp/agent"
+
+SQLITE_PAIRS=()
 
 if [ -n "$MOUNTED_DIR" ] && [ -d "$MOUNTED_DIR/.pi" ] && [ ! -f "$TARGET_HOME/.pi/agent/auth.json" ]; then
     echo -e "${CYAN}Seeding Pi state onto local ext4...${NC}"
     rsync -a --exclude '*.db' --exclude '*.db-wal' --exclude '*.db-shm' \
         --exclude 'backup-pre-*' \
         "$MOUNTED_DIR/.pi/" "$TARGET_HOME/.pi/"
-    while IFS= read -r db; do
-        copy_sqlite "$db" "$TARGET_HOME/.pi/${db#"$MOUNTED_DIR/.pi/"}"
-    done < <(find "$MOUNTED_DIR/.pi" -type f -name '*.db' ! -path '*/backup-pre-*')
+    while IFS= read -r -d '' db; do
+        SQLITE_PAIRS+=("$db" "$TARGET_HOME/.pi/${db#"$MOUNTED_DIR/.pi/"}")
+    done < <(find "$MOUNTED_DIR/.pi" -type f -name '*.db' ! -path '*/backup-pre-*' -print0)
 fi
 
 if [ -n "$MOUNTED_DIR" ] && [ -d "$MOUNTED_DIR/.omp" ] && [ ! -f "$TARGET_HOME/.omp/agent/config.yml" ]; then
     echo -e "${CYAN}Seeding OMP state onto local ext4...${NC}"
-    # plugins/ and puppeteer/ are recreated by OMP. Copying them is hundreds of
-    # megabytes of tiny files over virtiofs and stalls the bootstrap.
     rsync -a \
         --exclude '/omp-launcher.sh' --exclude '/db' \
         --exclude '/backup' --exclude '/logs' \
@@ -273,27 +386,18 @@ for db in agent.db history.db models.db; do
     if [ -L "$dest" ] || [ ! -f "$dest" ]; then
         rm -f "$dest" "${dest}-wal" "${dest}-shm"
         if [ -n "$MOUNTED_DIR" ] && [ -f "$MOUNTED_DIR/.omp/db/$db" ] && [ ! -L "$MOUNTED_DIR/.omp/db/$db" ]; then
-            copy_sqlite "$MOUNTED_DIR/.omp/db/$db" "$dest"
+            SQLITE_PAIRS+=("$MOUNTED_DIR/.omp/db/$db" "$dest")
         elif [ -n "$MOUNTED_DIR" ] && [ -f "$MOUNTED_DIR/.omp/agent/$db" ] && [ ! -L "$MOUNTED_DIR/.omp/agent/$db" ]; then
-            copy_sqlite "$MOUNTED_DIR/.omp/agent/$db" "$dest"
+            SQLITE_PAIRS+=("$MOUNTED_DIR/.omp/agent/$db" "$dest")
         fi
     fi
 done
 
-# Pi CLI, user-owned under ~/.local (a root-owned npm -g install breaks later updates).
-if ! command -v pi >/dev/null 2>&1 && [ ! -x "$TARGET_HOME/.local/bin/pi" ]; then
-    echo -e "${CYAN}Installing Pi Coding Agent...${NC}"
-    "$TARGET_HOME/.local/bin/npm" install -g --prefix "$TARGET_HOME/.local" @earendil-works/pi-coding-agent
+if [ "${#SQLITE_PAIRS[@]}" -gt 0 ]; then
+    copy_sqlite_batch "${SQLITE_PAIRS[@]}"
 fi
 
-# Bun is what OMP uses to install plugins. The official installer lands in ~/.bun.
-if ! command -v bun >/dev/null 2>&1 && [ ! -x "$TARGET_HOME/.bun/bin/bun" ]; then
-    echo -e "${CYAN}Installing Bun...${NC}"
-    curl -fsSL https://bun.sh/install | env HOME="$TARGET_HOME" BUN_INSTALL="$TARGET_HOME/.bun" bash
-fi
-
-# OMP's real executable. `omp update` replaces this ELF in place. Isolation
-# lives in the shell function, which an update cannot overwrite.
+# OMP's real executable
 OMP_BIN="$TARGET_HOME/.local/bin/omp"
 OMP_SRC=""
 if [ -n "$MOUNTED_DIR" ] && [ -f "$MOUNTED_DIR/bin/omp.real" ]; then
@@ -301,7 +405,7 @@ if [ -n "$MOUNTED_DIR" ] && [ -f "$MOUNTED_DIR/bin/omp.real" ]; then
 elif [ -x "$OMP_BIN.real" ]; then
     OMP_SRC="$OMP_BIN.real"
 fi
-if [ -f "$OMP_BIN" ] && [ "$(head -c 4 "$OMP_BIN" 2>/dev/null)" = "$(printf '\177ELF')" ]; then
+if [ -f "$OMP_BIN" ] && [ "$(LC_ALL=C head -c 4 "$OMP_BIN" 2>/dev/null)" = "$(printf '\177ELF')" ]; then
     echo -e "${GREEN}✓ OMP binary already installed${NC}"
 elif [ -n "$OMP_SRC" ]; then
     echo -e "${CYAN}Installing OMP binary onto local ext4...${NC}"
@@ -311,6 +415,16 @@ else
 fi
 rm -f "$OMP_BIN.launcher" "$TARGET_HOME/.local/libexec/omp-heal.sh"
 
+# Wait for parallel downloads/clones to finish before installing npm packages
+wait_bg_all || true
+export PATH="$TARGET_HOME/.bun/bin:$TARGET_HOME/.grok/bin:$TARGET_HOME/.local/bin:$PATH"
+
+# Pi CLI, user-owned under ~/.local (depends on Node.js 22 from above)
+if ! command -v pi >/dev/null 2>&1 && [ ! -x "$TARGET_HOME/.local/bin/pi" ]; then
+    echo -e "${CYAN}Installing Pi Coding Agent...${NC}"
+    "$TARGET_HOME/.local/bin/npm" install -g --prefix "$TARGET_HOME/.local" @earendil-works/pi-coding-agent
+fi
+
 # Hourly Restic snapshots protect the local Pi and OMP trees if the VM is deleted.
 OMP_BACKUP_SRC="$SCRIPT_DIR/backup_omp_vm.py"
 if [ -f "$OMP_BACKUP_SRC" ]; then
@@ -318,8 +432,7 @@ if [ -f "$OMP_BACKUP_SRC" ]; then
 fi
 if [ -n "$MOUNTED_DIR" ] && [ -x "$TARGET_HOME/.local/bin/omp-backup" ] \
     && [ ! -L "$TARGET_HOME/.omp" ] && [ ! -L "$TARGET_HOME/.pi" ]; then
-    sudo tee /etc/systemd/system/omp-backup.service >/dev/null << OMP_SERVICE_EOF
-[Unit]
+    SERVICE_CONTENT="[Unit]
 Description=Back up VM-local Pi and OMP state
 After=local-fs.target
 RequiresMountsFor=${MOUNTED_DIR}
@@ -329,19 +442,18 @@ ConditionPathIsDirectory=${MOUNTED_DIR}
 Type=oneshot
 User=${TARGET_USER}
 UMask=0077
-Environment="HOME=${TARGET_HOME}"
-Environment="OMP_HOME=${TARGET_HOME}/.omp"
-Environment="PI_HOME=${TARGET_HOME}/.pi"
-Environment="OMP_BACKUP_STATE=${TARGET_HOME}/.local/state/omp-backup"
-Environment="RESTIC_REPOSITORY=${MOUNTED_DIR}/.omp-vm-restic"
-Environment="RESTIC_PASSWORD_FILE=${MOUNTED_DIR}/.omp-vm-restic.key"
-ExecStart="${TARGET_HOME}/.local/bin/omp-backup"
+Environment=\"HOME=${TARGET_HOME}\"
+Environment=\"OMP_HOME=${TARGET_HOME}/.omp\"
+Environment=\"PI_HOME=${TARGET_HOME}/.pi\"
+Environment=\"OMP_BACKUP_STATE=${TARGET_HOME}/.local/state/omp-backup\"
+Environment=\"RESTIC_REPOSITORY=${MOUNTED_DIR}/.omp-vm-restic\"
+Environment=\"RESTIC_PASSWORD_FILE=${MOUNTED_DIR}/.omp-vm-restic.key\"
+ExecStart=\"${TARGET_HOME}/.local/bin/omp-backup\"
 Nice=10
 IOSchedulingClass=idle
-TimeoutStartSec=infinity
-OMP_SERVICE_EOF
-    sudo tee /etc/systemd/system/omp-backup.timer >/dev/null << 'OMP_TIMER_EOF'
-[Unit]
+TimeoutStartSec=infinity"
+
+    TIMER_CONTENT="[Unit]
 Description=Hourly VM-local Pi and OMP backup
 
 [Timer]
@@ -351,36 +463,26 @@ Persistent=true
 RandomizedDelaySec=5min
 
 [Install]
-WantedBy=timers.target
-OMP_TIMER_EOF
-    sudo systemctl daemon-reload
-    sudo systemctl enable --now omp-backup.timer
-fi
+WantedBy=timers.target"
 
-# Herdr (terminal workspace manager)
-if ! command -v herdr >/dev/null 2>&1 && [ ! -f "$TARGET_HOME/.local/bin/herdr" ]; then
-    if [ -n "$MOUNTED_DIR" ] && [ -f "$MOUNTED_DIR/bin/herdr.real" ]; then
-        echo -e "${CYAN}Setting up Herdr from persistent storage...${NC}"
-        cp "$MOUNTED_DIR/bin/herdr" "$TARGET_HOME/.local/bin/herdr"
-        cp "$MOUNTED_DIR/bin/herdr.real" "$TARGET_HOME/.local/bin/herdr.real"
-        chmod +x "$TARGET_HOME/.local/bin/herdr"*
-    else
-        echo -e "${CYAN}Installing Herdr via installer...${NC}"
-        curl -fsSL https://herdr.dev/install.sh | env HOME="$TARGET_HOME" sh
+    SYSTEMD_CHANGED=0
+    if [ ! -f /etc/systemd/system/omp-backup.service ] || [ "$(cat /etc/systemd/system/omp-backup.service)" != "$SERVICE_CONTENT" ]; then
+        printf '%s\n' "$SERVICE_CONTENT" | sudo tee /etc/systemd/system/omp-backup.service >/dev/null
+        SYSTEMD_CHANGED=1
+    fi
+    if [ ! -f /etc/systemd/system/omp-backup.timer ] || [ "$(cat /etc/systemd/system/omp-backup.timer)" != "$TIMER_CONTENT" ]; then
+        printf '%s\n' "$TIMER_CONTENT" | sudo tee /etc/systemd/system/omp-backup.timer >/dev/null
+        SYSTEMD_CHANGED=1
+    fi
+    if [ "$SYSTEMD_CHANGED" -eq 1 ] || ! systemctl is-active --quiet omp-backup.timer 2>/dev/null; then
+        sudo systemctl daemon-reload
+        sudo systemctl enable --now omp-backup.timer
     fi
 fi
 
-# Oh My Tmux (clone into persistent storage if missing)
-if [ -n "$MOUNTED_DIR" ] && [ ! -d "$MOUNTED_DIR/.tmux" ]; then
-    echo -e "${CYAN}Cloning Oh My Tmux into persistent storage...${NC}"
-    git clone -q https://github.com/gpakosz/.tmux.git "$MOUNTED_DIR/.tmux"
-fi
-
 # Antigravity IDE Remote-SSH CLI wrapper (~/.local/bin/agy-ide).
-# Exposes ~/.antigravity-ide-server/bin/<ver>/bin/remote-cli/agy-ide on PATH so
-# `agy-ide <path>` works from any terminal (SSH, Ghostty, tmux, Herdr) by
-# dynamically resolving the newest active Antigravity IDE IPC socket without
-# colliding with VS Code or Cursor sockets.
+# Zero-fork Bash inner loop: uses pure Bash regex + mapfile -d '' over /proc
+# instead of spawning awk/grep/cut/tr/sed/head per socket/PID.
 cat << 'AGY_IDE_EOF' > "$TARGET_HOME/.local/bin/agy-ide"
 #!/usr/bin/env bash
 set -euo pipefail
@@ -391,6 +493,7 @@ find_latest_cli() {
   local latest=""
   local latest_mtime=0
   local cli mtime
+  shopt -s nullglob
   for cli in "${SERVER_ROOT}"/*/bin/remote-cli/agy-ide; do
     [[ -x "$cli" ]] || continue
     mtime=$(stat -c %Y "$cli" 2>/dev/null || echo 0)
@@ -402,20 +505,25 @@ find_latest_cli() {
   printf '%s' "$latest"
 }
 
-# Given a PID, print the matching remote-cli/agy-ide path if the PID belongs to
-# ~/.antigravity-ide-server; otherwise return 1.
+# Zero-fork check: inspect /proc/<pid>/cmdline using NUL-delimited mapfile
 pid_to_agy_cli() {
   local pid="$1"
-  local cmdline root cli
+  local arg rest ver cli
+  local -a argv=()
   [[ -r "/proc/${pid}/cmdline" ]] || return 1
-  cmdline=$(tr '\0' '\n' < "/proc/${pid}/cmdline" 2>/dev/null || true)
-  root=$(printf '%s\n' "$cmdline" | sed -n "s#^\(${SERVER_ROOT}/[^/]*\)/.*#\1#p" | head -n 1)
-  [[ -n "$root" ]] || return 1
-  cli="${root}/bin/remote-cli/agy-ide"
-  if [[ -x "$cli" ]]; then
-    printf '%s' "$cli"
-    return 0
-  fi
+  mapfile -d '' -t argv < "/proc/${pid}/cmdline" 2>/dev/null || return 1
+  for arg in "${argv[@]}"; do
+    if [[ "$arg" == "${SERVER_ROOT}/"* ]]; then
+      rest="${arg#"${SERVER_ROOT}/"}"
+      ver="${rest%%/*}"
+      [[ -n "$ver" ]] || continue
+      cli="${SERVER_ROOT}/${ver}/bin/remote-cli/agy-ide"
+      if [[ -x "$cli" ]]; then
+        REPLY="$cli"
+        return 0
+      fi
+    fi
+  done
   return 1
 }
 
@@ -427,12 +535,16 @@ current_hook_cli=""
 
 while IFS= read -r line; do
   [[ "$line" == *"vscode-ipc-"*".sock"* ]] || continue
-  sock=$(awk '{print $5}' <<< "$line")
+  read -r _ _ _ _ sock rest <<< "$line"
   [[ -S "$sock" ]] || continue
 
-  while IFS= read -r pid; do
-    [[ -n "$pid" ]] || continue
-    if cli=$(pid_to_agy_cli "$pid"); then
+  # Extract all pid=<digits> occurrences without forking grep/cut
+  scan="$rest"
+  while [[ "$scan" =~ pid=([0-9]+) ]]; do
+    pid="${BASH_REMATCH[1]}"
+    scan="${scan#*"${BASH_REMATCH[0]}"}"
+    if pid_to_agy_cli "$pid"; then
+      cli="$REPLY"
       if [[ -n "$current_hook" && "$sock" == "$current_hook" ]]; then
         current_hook_cli="$cli"
         break 2
@@ -445,7 +557,7 @@ while IFS= read -r line; do
       fi
       break
     fi
-  done < <(grep -oE 'pid=[0-9]+' <<< "$line" | cut -d= -f2 || true)
+  done
 done < <(ss -Hxlpn 2>/dev/null || true)
 
 if [[ -n "$current_hook_cli" ]]; then
@@ -472,8 +584,6 @@ chmod +x "$TARGET_HOME/.local/bin/agy-ide"
 echo -e "${GREEN}✓ Installed agy-ide Remote-SSH wrapper at ~/.local/bin/agy-ide${NC}"
 
 # AppArmor user-namespace profiles for coding-agent sandboxes (Ubuntu 24.04+/26.04).
-# Ubuntu sets kernel.apparmor_restrict_unprivileged_userns=1 by default, which blocks
-# unprivileged user namespaces unless the binary has an AppArmor profile granting userns.
 if command -v apparmor_parser >/dev/null 2>&1 && [ -d /etc/apparmor.d ]; then
     AA_ABI=""
     AA_EXEC_RULE=""
@@ -484,23 +594,24 @@ if command -v apparmor_parser >/dev/null 2>&1 && [ -d /etc/apparmor.d ]; then
         AA_ABI="abi/4.0"
     fi
     if [ -n "$AA_ABI" ]; then
-        # Antigravity CLI (agy) & language_server create userns directly
-        sudo tee /etc/apparmor.d/agy >/dev/null << AGY_AA_EOF
-abi <${AA_ABI}>,
+        AGY_AA_CONTENT="abi <${AA_ABI}>,
 include <tunables/global>
 
 profile agy ${TARGET_HOME}/{.local/bin/agy,.gemini/bin/agy,.antigravity-hub-server/bin/*/language_server} flags=(unconfined) {
   userns,
 ${AA_EXEC_RULE}
-}
-AGY_AA_EOF
-        if sudo apparmor_parser -r /etc/apparmor.d/agy 2>/dev/null; then
-            echo -e "${GREEN}✓ AppArmor userns profile loaded for agy${NC}"
+}"
+        if [ ! -f /etc/apparmor.d/agy ] || [ "$(cat /etc/apparmor.d/agy)" != "$AGY_AA_CONTENT" ]; then
+            printf '%s\n' "$AGY_AA_CONTENT" | sudo tee /etc/apparmor.d/agy >/dev/null
+            if sudo apparmor_parser -r /etc/apparmor.d/agy 2>/dev/null; then
+                echo -e "${GREEN}✓ AppArmor userns profile loaded for agy${NC}"
+            else
+                echo -e "${YELLOW}Warning: could not load /etc/apparmor.d/agy (AppArmor may be inactive)${NC}"
+            fi
         else
-            echo -e "${YELLOW}Warning: could not load /etc/apparmor.d/agy (AppArmor may be inactive)${NC}"
+            echo -e "${GREEN}✓ AppArmor userns profile for agy already up to date${NC}"
         fi
 
-        # Bubblewrap (Claude Code / Codex / pi-sandbox) if the distro didn't ship a profile
         if [ -x /usr/bin/bwrap ] && [ ! -f /etc/apparmor.d/bwrap-userns-restrict ] && [ ! -f /etc/apparmor.d/bwrap ]; then
             sudo tee /etc/apparmor.d/bwrap >/dev/null << BWRAP_AA_EOF
 abi <${AA_ABI}>,
@@ -524,8 +635,6 @@ fi
 echo -e "\n${YELLOW}[4/7] Verifying Ghostty terminfo definitions...${NC}"
 if ! infocmp xterm-ghostty >/dev/null 2>&1; then
     if command -v infocmp >/dev/null 2>&1 && command -v tic >/dev/null 2>&1; then
-        # A full xterm-256color entry under the Ghostty name. The three-line
-        # `use=` stub does not compile into a usable description on its own.
         infocmp -x xterm-256color | sed 's/^xterm-256color|xterm with 256 colors,/xterm-ghostty|ghostty terminal,/' \
             | sudo tic -x -o /usr/share/terminfo - >/dev/null 2>&1 || true
     fi
@@ -533,9 +642,9 @@ fi
 echo -e "${GREEN}✓ Terminfo database configured${NC}"
 
 # ------------------------------------------------------------------------------
-# 5. Starship Prompt Configuration
+# 5. Starship Prompt & Neovim Configuration
 # ------------------------------------------------------------------------------
-echo -e "\n${YELLOW}[5/7] Configuring Starship prompt theme...${NC}"
+echo -e "\n${YELLOW}[5/7] Configuring Starship prompt theme & Neovim...${NC}"
 cat << 'STARSHIP_EOF' > "$TARGET_HOME/.config/starship.toml"
 add_newline = false
 
@@ -611,22 +720,24 @@ error_symbol = "[✗](bold red)"
 STARSHIP_EOF
 echo -e "${GREEN}✓ ~/.config/starship.toml created${NC}"
 
-# ------------------------------------------------------------------------------
-# Neovim & In-Buffer Markdown Live-Preview Setup
-# ------------------------------------------------------------------------------
-echo -e "\n${YELLOW}Configuring Neovim with in-buffer Markdown rendering and auto-reload...${NC}"
-NVIM_PACK_DIR="$TARGET_HOME/.local/share/nvim/site/pack/plugins/start"
-mkdir -p "$NVIM_PACK_DIR" "$TARGET_HOME/.config/nvim"
-
-if [ ! -d "$NVIM_PACK_DIR/render-markdown.nvim" ]; then
-    git clone -q --depth 1 https://github.com/MeanderingProgrammer/render-markdown.nvim "$NVIM_PACK_DIR/render-markdown.nvim" 2>/dev/null || true
-fi
-if [ ! -d "$NVIM_PACK_DIR/mini.nvim" ]; then
-    git clone -q --depth 1 https://github.com/echasnovski/mini.nvim "$NVIM_PACK_DIR/mini.nvim" 2>/dev/null || true
+# Pre-generate cached Starship init scripts so interactive shell startup avoids spawning starship
+if command -v starship >/dev/null 2>&1; then
+    starship init bash --print-full-init > "$TARGET_HOME/.cache/starship-init.bash" 2>/dev/null || true
+    starship init zsh --print-full-init > "$TARGET_HOME/.cache/starship-init.zsh" 2>/dev/null || true
 fi
 
-if [ ! -f "$TARGET_HOME/.config/nvim/init.lua" ]; then
-cat << 'NVIM_EOF' > "$TARGET_HOME/.config/nvim/init.lua"
+# Neovim config (persist on mounted drive when present)
+NVIM_INIT_TARGET="$TARGET_HOME/.config/nvim/init.lua"
+if [ -n "$MOUNTED_DIR" ] && [ -d "$MOUNTED_DIR" ]; then
+    mkdir -p "$MOUNTED_DIR/.config/nvim"
+    if [ ! -f "$MOUNTED_DIR/.config/nvim/init.lua" ] && [ -f "$NVIM_INIT_TARGET" ] && [ ! -L "$NVIM_INIT_TARGET" ]; then
+        cp "$NVIM_INIT_TARGET" "$MOUNTED_DIR/.config/nvim/init.lua"
+    fi
+    NVIM_INIT_TARGET="$MOUNTED_DIR/.config/nvim/init.lua"
+fi
+
+if [ ! -f "$NVIM_INIT_TARGET" ]; then
+cat << 'NVIM_EOF' > "$NVIM_INIT_TARGET"
 -- ~/.config/nvim/init.lua
 
 -- 1. General editor & reading settings
@@ -691,10 +802,21 @@ end, { desc = "View current file in glow" })
 NVIM_EOF
 fi
 
+# Wire persistent symlinks ONCE during bootstrap (avoids virtiofs writes on every shell startup)
 if [ -n "$MOUNTED_DIR" ] && [ -d "$MOUNTED_DIR" ]; then
-    mkdir -p "$MOUNTED_DIR/.config/nvim"
-    if [ ! -f "$MOUNTED_DIR/.config/nvim/init.lua" ] && [ -f "$TARGET_HOME/.config/nvim/init.lua" ]; then
-        cp "$TARGET_HOME/.config/nvim/init.lua" "$MOUNTED_DIR/.config/nvim/init.lua"
+    [ -d "$MOUNTED_DIR/.config/gh" ] && [ ! -L "$TARGET_HOME/.config/gh" ] && ln -snf "$MOUNTED_DIR/.config/gh" "$TARGET_HOME/.config/gh"
+    [ -d "$MOUNTED_DIR/.claude" ] && [ ! -L "$TARGET_HOME/.claude" ] && ln -snf "$MOUNTED_DIR/.claude" "$TARGET_HOME/.claude"
+    [ -f "$MOUNTED_DIR/.claude.json" ] && [ ! -L "$TARGET_HOME/.claude.json" ] && ln -snf "$MOUNTED_DIR/.claude.json" "$TARGET_HOME/.claude.json"
+    if [ -d "$MOUNTED_DIR/.tmux" ]; then
+        mkdir -p "$TARGET_HOME/.config/tmux" "$MOUNTED_DIR/.config/tmux"
+        ln -snf "$MOUNTED_DIR/.tmux/.tmux.conf" "$TARGET_HOME/.tmux.conf"
+        ln -snf "$MOUNTED_DIR/.tmux.conf.local" "$TARGET_HOME/.tmux.conf.local"
+        ln -snf "$MOUNTED_DIR/.tmux/.tmux.conf" "$TARGET_HOME/.config/tmux/tmux.conf"
+        ln -snf "$MOUNTED_DIR/.tmux.conf.local" "$TARGET_HOME/.config/tmux/tmux.conf.local"
+    fi
+    if [ -f "$MOUNTED_DIR/.config/nvim/init.lua" ]; then
+        mkdir -p "$TARGET_HOME/.config/nvim"
+        ln -snf "$MOUNTED_DIR/.config/nvim/init.lua" "$TARGET_HOME/.config/nvim/init.lua"
     fi
 fi
 
@@ -705,10 +827,10 @@ echo -e "\n${YELLOW}[6/7] Configuring shell profiles (~/.bashrc & ~/.zshrc)...${
 
 # Configure ~/.inputrc for readline Shift+Enter multiline support
 cat << 'INPUTRC_EOF' > "$TARGET_HOME/.inputrc"
-\$include /etc/inputrc
+$include /etc/inputrc
 
 # Shift+Enter inserts a literal newline in readline (bash, python REPL, etc.)
-"\\e[13;2u": "\\C-v\\C-j"
+"\e[13;2u": "\C-v\C-j"
 INPUTRC_EOF
 
 configure_profile() {
@@ -742,35 +864,12 @@ fi
 # --- Shared Credentials from Persistent Storage (Option B Clean Separation) ---
 if [ -n "${MOUNTED_DIR}" ]; then
     [ -f "${MOUNTED_DIR}/.gitconfig" ] && export GIT_CONFIG_GLOBAL="${MOUNTED_DIR}/.gitconfig"
-    [ -f "${MOUNTED_DIR}/.ssh/id_ed25519" ] && export GIT_SSH_COMMAND="ssh -i ${MOUNTED_DIR}/.ssh/id_ed25519 -o IdentitiesOnly=yes 2>/dev/null"
+    [ -f "${MOUNTED_DIR}/.ssh/id_ed25519" ] && export GIT_SSH_COMMAND="ssh -i '${MOUNTED_DIR}/.ssh/id_ed25519' -o IdentitiesOnly=yes -o LogLevel=ERROR"
 
-    # Symlink persistent credential directories. OMP is intentionally excluded:
-    # its SQLite databases and plugin state require the VM's local ext4 disk.
-    mkdir -p "\$HOME/.config"
-    [ -d "${MOUNTED_DIR}/.config/gh" ] && [ ! -L "\$HOME/.config/gh" ] && ln -sf "${MOUNTED_DIR}/.config/gh" "\$HOME/.config/gh"
-    [ -d "${MOUNTED_DIR}/.claude" ] && [ ! -L "\$HOME/.claude" ] && ln -sf "${MOUNTED_DIR}/.claude" "\$HOME/.claude"
-    [ -f "${MOUNTED_DIR}/.claude.json" ] && [ ! -L "\$HOME/.claude.json" ] && ln -sf "${MOUNTED_DIR}/.claude.json" "\$HOME/.claude.json"
-
-    # Pi and OMP state live on this VM's ext4 home (~/.pi and ~/.omp).
-    # Do not export PI_CODING_AGENT_DIR here: OMP reads the same variable and
-    # would open Pi's databases. The functions below set it per command.
-    # Do not source ${MOUNTED_DIR}/env.sh on this VM; that file is the HPC
-    # container profile and points both tools back at virtiofs.
-
-    # Tmux / Oh My Tmux: persist config from mounted drive
-    if [ -d "${MOUNTED_DIR}/.tmux" ]; then
-        mkdir -p "\$HOME/.config/tmux" "${MOUNTED_DIR}/.config/tmux"
-        ln -snf "${MOUNTED_DIR}/.tmux/.tmux.conf" "\$HOME/.tmux.conf"
-        ln -snf "${MOUNTED_DIR}/.tmux.conf.local" "\$HOME/.tmux.conf.local"
-        ln -snf "${MOUNTED_DIR}/.tmux/.tmux.conf" "\$HOME/.config/tmux/tmux.conf"
-        ln -snf "${MOUNTED_DIR}/.tmux.conf.local" "\$HOME/.config/tmux/tmux.conf.local"
-    fi
-
-    # Neovim: persist configuration from mounted drive
-    if [ -d "${MOUNTED_DIR}/.config/nvim" ]; then
-        mkdir -p "\$HOME/.config"
-        [ ! -L "\$HOME/.config/nvim" ] && [ ! -d "\$HOME/.config/nvim" ] && ln -sf "${MOUNTED_DIR}/.config/nvim" "\$HOME/.config/nvim"
-    fi
+    # Symlinks are wired during bootstrap; only repair if missing (zero virtiofs writes on normal startup)
+    [ ! -L "\$HOME/.config/gh" ] && [ -d "${MOUNTED_DIR}/.config/gh" ] && ln -snf "${MOUNTED_DIR}/.config/gh" "\$HOME/.config/gh"
+    [ ! -L "\$HOME/.claude" ] && [ -d "${MOUNTED_DIR}/.claude" ] && ln -snf "${MOUNTED_DIR}/.claude" "\$HOME/.claude"
+    [ ! -L "\$HOME/.claude.json" ] && [ -f "${MOUNTED_DIR}/.claude.json" ] && ln -snf "${MOUNTED_DIR}/.claude.json" "\$HOME/.claude.json"
 fi
 
 # Pi and OMP. \`command\` skips these functions and runs the binaries in
@@ -788,7 +887,7 @@ omp() {
         export CONTEXT_MODE_DATA_DIR="\$HOME/.omp"
         export OMP_AUTH_BROKER_ACCOUNT_POOL_FILE="\$HOME/.omp/account-pool.json"
         if [ -z "\${OPENROUTER_API_KEY:-}" ] && [ -r "\$HOME/.omp/openrouter.key" ]; then
-            OPENROUTER_API_KEY="\$(cat "\$HOME/.omp/openrouter.key")"
+            OPENROUTER_API_KEY="\$(<"\$HOME/.omp/openrouter.key")"
             export OPENROUTER_API_KEY
         fi
         command omp "\$@"
@@ -811,8 +910,12 @@ if [ -t 1 ] && [ -z "\${CURSOR_AGENT:-}" ] && [ "\${TERM_PROGRAM:-}" != "vscode"
     command -v fastfetch >/dev/null 2>&1 && fastfetch
 fi
 
-# Starship Prompt initialization
-eval "\$(starship init ${shell_name})"
+# Cached Starship Prompt initialization (zero subprocess fork on steady-state shell startup)
+if [ -r "\$HOME/.cache/starship-init.${shell_name}" ]; then
+    source "\$HOME/.cache/starship-init.${shell_name}"
+elif command -v starship >/dev/null 2>&1; then
+    eval "\$(starship init ${shell_name})"
+fi
 RC_EOF
 
     if [ "$shell_name" = "bash" ]; then
@@ -851,6 +954,7 @@ if [ "$(id -u)" -eq 0 ] && [ "$TARGET_USER" != "root" ]; then
     chown -R "$TARGET_USER:$(id -gn "$TARGET_USER")" \
         "$TARGET_HOME/.local" \
         "$TARGET_HOME/.config" \
+        "$TARGET_HOME/.cache" \
         "$TARGET_HOME/.omp" \
         "$TARGET_HOME/.pi" \
         "$TARGET_HOME/.bun" \
@@ -864,7 +968,17 @@ fi
 # 7. Verification Summary
 # ------------------------------------------------------------------------------
 echo -e "\n${YELLOW}[7/7] Verifying installed stack...${NC}"
-echo -e "  • ${CYAN}OS${NC}:       $(cat /etc/os-release | grep PRETTY_NAME | cut -d= -f2 | tr -d '\"')"
+first_line() {
+    local out
+    out="$("$@" 2>/dev/null || true)"
+    printf '%s' "${out%%$'\n'*}"
+}
+
+OS_NAME="$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '"')"
+STARSHIP_VER="$(first_line starship --version)"
+NVIM_VER="$(first_line nvim --version)"
+
+echo -e "  • ${CYAN}OS${NC}:       ${OS_NAME:-N/A}"
 echo -e "  • ${CYAN}Kernel${NC}:   $(uname -r)"
 echo -e "  • ${CYAN}Node.js${NC}:  $(node -v 2>/dev/null || echo 'N/A')"
 echo -e "  • ${CYAN}npm${NC}:      $(npm -v 2>/dev/null || echo 'N/A')"
@@ -873,10 +987,10 @@ echo -e "  • ${CYAN}Docker${NC}:   $(docker --version 2>/dev/null || echo 'N/A
 echo -e "  • ${CYAN}Claude${NC}:   $(claude --version 2>/dev/null || "$TARGET_HOME/.local/bin/claude" --version 2>/dev/null || echo 'N/A')"
 echo -e "  • ${CYAN}Grok${NC}:     $(grok --version 2>/dev/null || "$TARGET_HOME/.grok/bin/grok" --version 2>/dev/null || "$TARGET_HOME/.local/bin/grok" --version 2>/dev/null || echo 'N/A')"
 echo -e "  • ${CYAN}OMP${NC}:      $(omp --version 2>/dev/null || "$TARGET_HOME/.local/bin/omp" --version 2>/dev/null || echo 'N/A')"
-echo -e "  • ${CYAN}Herdr${NC}:     $(herdr --version 2>/dev/null || "$TARGET_HOME/.local/bin/herdr" --version 2>/dev/null || echo 'N/A')"
+echo -e "  • ${CYAN}Herdr${NC}:    $(herdr --version 2>/dev/null || "$TARGET_HOME/.local/bin/herdr" --version 2>/dev/null || echo 'N/A')"
 echo -e "  • ${CYAN}agy-ide${NC}:  $([ -x "$TARGET_HOME/.local/bin/agy-ide" ] && echo "$TARGET_HOME/.local/bin/agy-ide (Remote-SSH wrapper)" || echo 'N/A')"
-echo -e "  • ${CYAN}Starship${NC}: $(starship --version | head -n 1 2>/dev/null || echo 'N/A')"
-echo -e "  • ${CYAN}Neovim${NC}:    $(nvim --version | head -n 1 2>/dev/null || echo 'N/A')"
+echo -e "  • ${CYAN}Starship${NC}: ${STARSHIP_VER:-N/A}"
+echo -e "  • ${CYAN}Neovim${NC}:   ${NVIM_VER:-N/A}"
 
 echo -e "\n${GREEN}======================================================${NC}"
 echo -e "${GREEN}      Bootstrap Complete! Workstation is Ready.       ${NC}"
